@@ -1,0 +1,579 @@
+"""Dialog des Plugins: zwei Reiter (Demodaten ohne Anmeldung, Geodaten-Abo mit Anmeldung), darunter Zielordner,
+Prüfen, Herunterladen, Abbrechen, Paketliste und Protokoll.
+
+Alles Netzwerk und Dateien läuft im Kern (geodatenabo_download.py, auch als Kommandozeile im Einsatz); hier nur
+Oberfläche. Lange Arbeiten laufen als GeodatenaboAufgabe im Hintergrund.
+"""
+
+from pathlib import Path
+
+from qgis.core import QgsApplication, QgsSettings
+from qgis.PyQt.QtCore import Qt, QUrl
+from qgis.PyQt.QtGui import QDesktopServices
+from qgis.PyQt.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
+                                 QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+                                 QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressBar,
+                                 QPushButton, QSplitter, QStyle, QTableWidget, QTableWidgetItem, QTabWidget,
+                                 QVBoxLayout, QWidget)
+
+from . import geodatenabo_download as G
+from . import zugang
+from .aufgabe import GeodatenaboAufgabe
+
+SETTINGS = "geodatenabo/"
+HOMEPAGE = "https://www.gis-akademie.de/gis/geodatenabo.html"
+DEMO, ABO = 0, 1
+MODI = {DEMO: "demo", ABO: "abo"}
+FORMATE = [("GeoPackage (für QGIS)", "gpkg"), ("File-Geodatabase (für ArcGIS Pro)", "fgdb"),
+           ("beides", "beide")]
+LAENDER_NAMEN = {"BW": "Baden-Württemberg", "BY": "Bayern", "BE": "Berlin", "BB": "Brandenburg", "HB": "Bremen",
+                 "HH": "Hamburg", "HE": "Hessen", "MV": "Mecklenburg-Vorpommern", "NI": "Niedersachsen",
+                 "NW": "Nordrhein-Westfalen", "RP": "Rheinland-Pfalz", "SL": "Saarland", "SN": "Sachsen",
+                 "ST": "Sachsen-Anhalt", "SH": "Schleswig-Holstein", "TH": "Thüringen"}
+SCHRITTE = {"pruefe": "Prüfe", "lade": "Lade", "entpacke": "Entpacke"}
+GEPRUEFT = Qt.CheckState.Checked
+OFFEN = Qt.CheckState.Unchecked
+
+
+def _liste(wert) -> list[str]:
+    """Liste aus QgsSettings: Qt liefert eine einelementige Liste als Text zurück (sonst würde "HB" zu H, B)."""
+    if not wert:
+        return []
+    return [wert] if isinstance(wert, str) else [str(w) for w in wert]
+
+
+def _checkliste(eintraege: list[tuple[str, str]]) -> QListWidget:
+    liste = QListWidget()
+    liste.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+    liste.setMaximumHeight(130)
+    for anzeige, wert in eintraege:
+        _eintrag(liste, anzeige, wert)
+    return liste
+
+
+def _eintrag(liste: QListWidget, anzeige: str, wert: str) -> None:
+    item = QListWidgetItem(anzeige)
+    item.setData(Qt.ItemDataRole.UserRole, wert)
+    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+    item.setCheckState(OFFEN)
+    liste.addItem(item)
+
+
+def _angehakt(liste: QListWidget) -> list[str]:
+    return [liste.item(i).data(Qt.ItemDataRole.UserRole) for i in range(liste.count())
+            if liste.item(i).checkState() == GEPRUEFT]
+
+
+def _anhaken(liste: QListWidget, werte) -> None:
+    werte = set(werte or [])
+    for i in range(liste.count()):
+        item = liste.item(i)
+        item.setCheckState(GEPRUEFT if item.data(Qt.ItemDataRole.UserRole) in werte else OFFEN)
+
+
+def _formatwahl() -> QComboBox:
+    box = QComboBox()
+    for anzeige, wert in FORMATE:
+        box.addItem(anzeige, wert)
+    return box
+
+
+class GeodatenaboDialog(QDialog):
+    def __init__(self, iface=None, parent=None):
+        super().__init__(parent)
+        self.iface = iface
+        self.server_abo = None
+        self.aufgabe = None
+        self.plan = None
+        self.zeilen: dict[str, int] = {}
+        self._paket_text = ""
+        self._ziele = {DEMO: "", ABO: ""}
+        self.setWindowTitle("GIS-Akademie Geodatenabo")
+        self.resize(900, 900)
+        self._aufbauen()
+        self._einstellungen_laden()
+        self._reiterhoehe()
+        self._zustand()
+
+    # ------------------------------------------------------------------ Aufbau
+    def _aufbauen(self):
+        haupt = QVBoxLayout(self)
+        self.reiter = QTabWidget()
+        self.reiter.addTab(self._reiter_demo(), "Demodaten")
+        self.reiter.addTab(self._reiter_abo(), "Geodaten-Abo")
+        haupt.addWidget(self.reiter, 0)
+
+        # Zielordner (je Reiter ein eigener)
+        zeile = QHBoxLayout()
+        self.ziel = QLineEdit()
+        bt_ziel = QPushButton("…")
+        bt_ziel.setMaximumWidth(40)
+        bt_ziel.clicked.connect(self._ziel_waehlen)
+        self.bt_ordner = QPushButton("Ordner öffnen")
+        zeile.addWidget(QLabel("Zielordner"))
+        zeile.addWidget(self.ziel)
+        zeile.addWidget(bt_ziel)
+        zeile.addWidget(self.bt_ordner)
+        haupt.addLayout(zeile)
+
+        # Schritte
+        zeile = QHBoxLayout()
+        self.bt_pruefen = QPushButton("Auf neue Daten prüfen")
+        self.bt_pruefen.setToolTip("Vergleicht die Daten auf dem Server mit dem Zielordner. Es wird nichts geladen.")
+        self.bt_laden = QPushButton("Neue Daten herunterladen")
+        self.bt_laden.setToolTip("Lädt alle neuen und geänderten Pakete und entpackt sie in den Zielordner. Unveränderte Daten werden "
+                                 "übersprungen – vorher prüfen ist nicht nötig.")
+        self.bt_abbrechen = QPushButton("Abbrechen")
+        stil = self.style()
+        self.bt_pruefen.setIcon(stil.standardIcon(QStyle.StandardPixmap.SP_BrowserReload))
+        self.bt_laden.setIcon(stil.standardIcon(QStyle.StandardPixmap.SP_ArrowDown))
+        # Hauptschritt farbig hervorgehoben, Prüfen als umrandeter Nebenschritt (feste Farben: lesbar in hellem
+        # und dunklem QGIS-Design)
+        self.bt_laden.setStyleSheet(
+            "QPushButton { background-color: #2e7d32; color: white; font-weight: bold; border: none;"
+            " border-radius: 4px; padding: 6px 18px; }"
+            "QPushButton:hover { background-color: #388e3c; }"
+            "QPushButton:pressed { background-color: #1b5e20; }"
+            "QPushButton:disabled { background-color: #a5a5a5; color: #eeeeee; }")
+        self.bt_pruefen.setStyleSheet(
+            "QPushButton { color: #2e7d32; font-weight: bold; border: 2px solid #2e7d32; border-radius: 4px;"
+            " padding: 4px 16px; background-color: transparent; }"
+            "QPushButton:hover { background-color: rgba(46, 125, 50, 0.12); }"
+            "QPushButton:disabled { color: #a5a5a5; border-color: #a5a5a5; }")
+        # Abbrechen: schlicht umrandet wie Prüfen, rot nur solange etwas läuft (nur dann ist er aktiv)
+        self.bt_abbrechen.setStyleSheet(
+            "QPushButton { color: #c62828; font-weight: bold; border: 2px solid #c62828; border-radius: 4px;"
+            " padding: 4px 16px; background-color: transparent; }"
+            "QPushButton:hover { background-color: rgba(198, 40, 40, 0.10); }"
+            "QPushButton:disabled { color: #a5a5a5; border-color: #c8c8c8; font-weight: normal; }")
+        self.bt_laden.setDefault(True)
+        for b in (self.bt_pruefen, self.bt_laden, self.bt_abbrechen):
+            b.setMinimumHeight(38)
+        zeile.setContentsMargins(0, 6, 0, 6)
+        zeile.addWidget(self.bt_pruefen)
+        zeile.addWidget(self.bt_laden)
+        zeile.addStretch()
+        zeile.addWidget(self.bt_abbrechen)
+        haupt.addLayout(zeile)
+
+        # Fortschritt
+        self.lb_summe = QLabel("")
+        self.lb_summe.setWordWrap(True)
+        self.balken = QProgressBar()
+        self.balken.setRange(0, 1000)
+        self.lb_fortschritt = QLabel("")
+        haupt.addWidget(self.lb_summe)
+        haupt.addWidget(self.balken)
+        haupt.addWidget(self.lb_fortschritt)
+
+        # Paketliste und Protokoll: verschiebbar, nehmen den restlichen Platz ein
+        self.tabelle = QTableWidget(0, 3)
+        self.tabelle.setHorizontalHeaderLabels(["Paket", "Größe", "Status"])
+        kopf = self.tabelle.horizontalHeader()
+        kopf.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        kopf.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        kopf.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.tabelle.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tabelle.verticalHeader().setVisible(False)
+        self.tabelle.setAlternatingRowColors(True)
+        self.protokoll = QPlainTextEdit()
+        self.protokoll.setReadOnly(True)
+        self.protokoll.setMaximumBlockCount(5000)
+        self.protokoll.setPlaceholderText("Protokoll")
+        teiler = QSplitter(Qt.Orientation.Vertical)
+        teiler.addWidget(self.tabelle)
+        teiler.addWidget(self.protokoll)
+        teiler.setStretchFactor(0, 3)
+        teiler.setStretchFactor(1, 2)
+        teiler.setChildrenCollapsible(False)
+        haupt.addWidget(teiler, 1)
+
+        self.reiter.currentChanged.connect(self._reiter_gewechselt)
+        self.bt_pruefen.clicked.connect(lambda: self.starten("pruefen"))
+        self.bt_laden.clicked.connect(lambda: self.starten("laden"))
+        self.bt_abbrechen.clicked.connect(self.abbrechen)
+        self.bt_ordner.clicked.connect(self._ordner_oeffnen)
+
+    def _reiter_demo(self) -> QWidget:
+        seite = QWidget()
+        lay = QVBoxLayout(seite)
+        info = QLabel("Kostenlose Demodaten zum Ausprobieren: <b>ALKIS und ATKIS für Bremen</b> (mit Bremerhaven).<br>"
+                      "Die Daten werden jeden Monat auf Aktualisierungen geprüft.<br>"
+                      f'Alle Bundesländer und die Zusatzdaten gibt es im <a href="{HOMEPAGE}">Geodatenabo der '
+                      "GIS-Akademie</a>.")
+        info.setWordWrap(True)
+        info.setOpenExternalLinks(True)
+        lay.addWidget(info)
+        zeile = QHBoxLayout()
+        self.cb_demo = {"alkis": QCheckBox("ALKIS Bremen"), "atkis": QCheckBox("ATKIS Bremen")}
+        for cb in self.cb_demo.values():
+            zeile.addWidget(cb)
+        zeile.addStretch()
+        lay.addLayout(zeile)
+        form = QFormLayout()
+        self.format_demo = _formatwahl()
+        form.addRow("Format", self.format_demo)
+        lay.addLayout(form)
+        return seite
+
+    def _reiterhoehe(self):
+        """Der Reiterbereich so hoch wie der sichtbare Reiter (sonst bekommt der kurze Demo-Reiter die Höhe des
+        Abo-Reiters) - der Platz bleibt für Paketliste und Protokoll."""
+        # QTabWidget nimmt sonst das Maximum aller Reiter als Wunschhoehe - daher die Hoehe direkt setzen
+        seite = self.reiter.currentWidget()
+        rahmen = self.reiter.style().pixelMetric(QStyle.PixelMetric.PM_DefaultFrameWidth)
+        rand = self.reiter.tabBar().sizeHint().height() + 2 * rahmen + 8
+        # Umbrechende Texte: Höhe für die tatsächliche Breite (sizeHint rechnet mit einer schmalen Breite und ist
+        # dann zu hoch)
+        breite = self.width() - 2 * rahmen - 30
+        hoehe = seite.heightForWidth(breite) if seite.hasHeightForWidth() else -1
+        self.reiter.setFixedHeight((hoehe if hoehe > 0 else seite.sizeHint().height()) + rand)
+
+    def resizeEvent(self, ereignis):
+        super().resizeEvent(ereignis)
+        if hasattr(self, "reiter"):
+            self._reiterhoehe()
+
+    def _reiter_abo(self) -> QWidget:
+        seite = QWidget()
+        lay = QVBoxLayout(seite)
+        raster = QGridLayout()
+        self.benutzer = QLineEdit()
+        self.passwort = QLineEdit()
+        self.passwort.setEchoMode(QLineEdit.EchoMode.Password)
+        self.merken = QCheckBox("Zugangsdaten in QGIS speichern (verschlüsselt)")
+        self.bt_verbinden = QPushButton("Anmelden")
+        self.lb_zugang = QLabel("Nicht angemeldet")
+        self.lb_zugang.setWordWrap(True)
+        raster.addWidget(QLabel("Benutzer"), 0, 0)
+        raster.addWidget(self.benutzer, 0, 1)
+        raster.addWidget(QLabel("Passwort"), 1, 0)
+        raster.addWidget(self.passwort, 1, 1)
+        raster.addWidget(self.bt_verbinden, 0, 2, 2, 1)
+        raster.addWidget(self.merken, 2, 1)
+        raster.addWidget(self.lb_zugang, 3, 0, 1, 3)
+        lay.addLayout(raster)
+
+        box = QGroupBox("Auswahl")
+        raster = QGridLayout(box)
+        self.cb_bereich = {k: QCheckBox(t) for k, (_, t) in G.BEREICHE.items()}
+        zeile = QHBoxLayout()
+        for cb in self.cb_bereich.values():
+            zeile.addWidget(cb)
+        zeile.addStretch()
+        self.format_abo = _formatwahl()
+        self.laender = _checkliste([(f"{n} ({k})", k) for k, n in LAENDER_NAMEN.items()])
+        self.themen = _checkliste([])
+        raster.addLayout(zeile, 0, 0, 1, 2)
+        form = QFormLayout()
+        form.addRow("Format", self.format_abo)
+        raster.addLayout(form, 1, 0, 1, 2)
+        raster.addWidget(QLabel("Bundesländer (ALKIS/ATKIS) – nichts angehakt = alle"), 2, 0)
+        raster.addWidget(QLabel("Themen (Zusatzdaten) – nichts angehakt = alle"), 2, 1)
+        raster.addWidget(self.laender, 3, 0)
+        raster.addWidget(self.themen, 3, 1)
+        lay.addWidget(box)
+        # Wer ein Thema bzw. Land anhakt, will diesen Bereich: Bereich automatisch mit anhaken (sonst würde die
+        # Auswahl stillschweigend ignoriert)
+        self.themen.itemChanged.connect(lambda item: self._bereich_mitnehmen(item, ["zusatz"]))
+        self.laender.itemChanged.connect(lambda item: self._bereich_mitnehmen(item, list(G.NACH_LAND)))
+        self.bt_verbinden.clicked.connect(self.verbinden)
+        self.passwort.returnPressed.connect(self.verbinden)
+        return seite
+
+    def _bereich_mitnehmen(self, item, bereiche: list[str]):
+        if item.checkState() != GEPRUEFT:
+            return
+        boxen = [self.cb_bereich[b] for b in bereiche if b in self.cb_bereich]
+        if boxen and not any(cb.isChecked() and cb.isEnabled() for cb in boxen):
+            for cb in boxen:
+                if cb.isEnabled():
+                    cb.setChecked(True)
+
+    # ------------------------------------------------------------------ Einstellungen
+    def _einstellungen_laden(self):
+        s = QgsSettings()
+        dokumente = Path.home() / "Documents"
+        self._ziele = {DEMO: s.value(SETTINGS + "ziel_demo", str(dokumente / "Geodatenabo_Demo")),
+                       ABO: s.value(SETTINGS + "ziel_abo", str(dokumente / "Geodatenabo"))}
+        for k, cb in self.cb_demo.items():
+            cb.setChecked(k in (_liste(s.value(SETTINGS + "bereiche_demo", [])) or ["atkis"]))
+        for box, schluessel in ((self.format_demo, "format_demo"), (self.format_abo, "format_abo")):
+            box.setCurrentIndex(max(box.findData(s.value(SETTINGS + schluessel, "gpkg")), 0))
+        _anhaken(self.laender, _liste(s.value(SETTINGS + "laender", [])))
+        self.benutzer.setText(s.value(SETTINGS + "benutzer", ""))
+        self._zugang_geladen = False
+        reiter = ABO if s.value(SETTINGS + "modus", "demo") == "abo" else DEMO
+        self.reiter.setCurrentIndex(reiter)
+        self.ziel.setText(self._ziele[reiter])
+        if reiter == ABO:
+            self._zugang_laden()
+
+    def _zugang_laden(self):
+        """Gespeicherte Zugangsdaten erst holen, wenn der Abo-Reiter gebraucht wird: QGIS fragt dafür ggf. nach
+        seinem Hauptpasswort - das soll bei den Demodaten nicht passieren."""
+        if self._zugang_geladen:
+            return
+        self._zugang_geladen = True
+        try:
+            gespeichert = zugang.laden()
+        except Exception:                              # Authentifizierungs-Datenbank nicht verfügbar
+            gespeichert = None
+        if gespeichert:
+            self.benutzer.setText(gespeichert[0])
+            self.passwort.setText(gespeichert[1])
+            self.merken.setChecked(True)
+
+    def _einstellungen_speichern(self):
+        s = QgsSettings()
+        self._ziele[self.reiter.currentIndex()] = self.ziel.text().strip()
+        s.setValue(SETTINGS + "modus", MODI[self.reiter.currentIndex()])
+        s.setValue(SETTINGS + "ziel_demo", self._ziele[DEMO])
+        s.setValue(SETTINGS + "ziel_abo", self._ziele[ABO])
+        s.setValue(SETTINGS + "bereiche_demo", [k for k, cb in self.cb_demo.items() if cb.isChecked()])
+        s.setValue(SETTINGS + "format_demo", self.format_demo.currentData())
+        s.setValue(SETTINGS + "format_abo", self.format_abo.currentData())
+        s.setValue(SETTINGS + "benutzer", self.benutzer.text().strip())
+        s.setValue(SETTINGS + "laender", _angehakt(self.laender))
+        s.setValue(SETTINGS + "themen", _angehakt(self.themen))
+        if self.server_abo is not None:
+            s.setValue(SETTINGS + "bereiche", [k for k, cb in self.cb_bereich.items() if cb.isChecked()])
+
+    # ------------------------------------------------------------------ Zustand
+    def _laeuft(self) -> bool:
+        return self.aufgabe is not None
+
+    def _zustand(self):
+        laeuft = self._laeuft()
+        bereit = self.reiter.currentIndex() == DEMO or self.server_abo is not None
+        self.reiter.setEnabled(not laeuft)
+        self.ziel.setEnabled(not laeuft)
+        for w in (self.bt_pruefen, self.bt_laden):
+            w.setEnabled(bereit and not laeuft)
+        self.bt_abbrechen.setEnabled(laeuft)
+
+    def _reiter_gewechselt(self, neu: int):
+        alt = ABO if neu == DEMO else DEMO
+        if self.ziel.text().strip():                   # beim ersten Laden ist das Feld noch leer
+            self._ziele[alt] = self.ziel.text().strip()
+        self.ziel.setText(self._ziele[neu])
+        self.tabelle.setRowCount(0)
+        self.zeilen = {}
+        self.plan = None
+        self.lb_summe.setText("")
+        self.lb_fortschritt.setText("")
+        self.balken.setValue(0)
+        if neu == ABO:
+            self._zugang_laden()
+        self._reiterhoehe()
+        self._zustand()
+
+    def _ziel_waehlen(self):
+        ordner = QFileDialog.getExistingDirectory(self, "Zielordner wählen", self.ziel.text())
+        if ordner:
+            self.ziel.setText(ordner)
+
+    def _ordner_oeffnen(self):
+        ordner = self.ziel.text().strip()
+        if ordner:
+            Path(ordner).mkdir(parents=True, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(ordner))
+
+    def _melde(self, stufe: str, text: str):
+        if stufe != "DEBUG":
+            self.protokoll.appendPlainText((f"{stufe}: " if stufe in ("WARNING", "ERROR") else "") + text)
+
+    # ------------------------------------------------------------------ Anmelden (Abo)
+    def verbinden(self):
+        if not (self.benutzer.text().strip() and self.passwort.text()):
+            QMessageBox.warning(self, "Geodatenabo", "Bitte Benutzer und Passwort eingeben.")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            server = G.Server(G.SERVER_URL, G.SERVER_PFAD, self.benutzer.text().strip(), self.passwort.text())
+            if not server.erreichbar():
+                raise G.ServerFehler(f"Server nicht erreichbar ({G.SERVER_URL}). Internetverbindung prüfen; "
+                                     "in Firmennetzen kann der Port 5011 gesperrt sein.")
+            server.anmelden()
+            zugaenge = {b: G.bereich_zugang(server, b) for b in G.BEREICHE}
+            themen = self._themen_lesen(server) if zugaenge.get("zusatz") else []
+        except G.ServerFehler as e:
+            QApplication.restoreOverrideCursor()
+            self.server_abo = None
+            self.lb_zugang.setText(f"Anmeldung fehlgeschlagen: {e}")
+            self._zustand()
+            return
+        QApplication.restoreOverrideCursor()
+        self.server_abo = server
+        if self.merken.isChecked():
+            if not zugang.speichern(self.benutzer.text().strip(), self.passwort.text()):
+                self._melde("WARNING", "Zugangsdaten konnten nicht in QGIS gespeichert werden")
+        else:
+            try:
+                zugang.vergessen()
+            except Exception:
+                pass
+        s = QgsSettings()
+        gespeichert = set(_liste(s.value(SETTINGS + "bereiche", [])))
+        im_abo = [b for b, z in zugaenge.items() if z]
+        for b, cb in self.cb_bereich.items():
+            cb.setEnabled(bool(zugaenge.get(b)))
+            cb.setChecked(bool(zugaenge.get(b)) and (not gespeichert or b in gespeichert))
+        self.themen.clear()
+        for t in themen:
+            _eintrag(self.themen, t.replace("_", " "), t)
+        _anhaken(self.themen, _liste(s.value(SETTINGS + "themen", [])))
+        text = ", ".join(G.BEREICHE[b][1] for b in im_abo) or "keine Daten"
+        self.lb_zugang.setText(f"Angemeldet als {server.benutzer}. Ihr Abo: {text}")
+        self._zustand()
+
+    @staticmethod
+    def _themen_lesen(server) -> list[str]:
+        wurzel = G.BEREICHE["zusatz"][0]
+        themen = set()
+        for fmt in ("FGDB", "GPKG"):
+            try:
+                themen |= {e.name for e in server.liste(wurzel, fmt) if e.ist_ordner}
+            except G.ServerFehler:
+                pass
+        try:
+            vorhanden = {e.name for e in server.liste(wurzel) if e.ist_ordner}
+            themen |= {o for o in G.SONDERABLAGEN.get("zusatz", ()) if o in vorhanden}
+        except G.ServerFehler:
+            pass
+        return sorted(themen)
+
+    # ------------------------------------------------------------------ Prüfen / Herunterladen
+    def _server_und_auswahl(self):
+        if self.reiter.currentIndex() == DEMO:
+            bereiche = [b for b, cb in self.cb_demo.items() if cb.isChecked()]
+            if not bereiche:
+                QMessageBox.warning(self, "Geodatenabo", "Bitte ALKIS und/oder ATKIS anhaken.")
+                return None, None
+            return G.ManifestQuelle(G.DEMO_URL), G.Auswahl(bereiche, self.format_demo.currentData())
+        bereiche = [b for b, cb in self.cb_bereich.items() if cb.isChecked()]
+        if not bereiche:
+            QMessageBox.warning(self, "Geodatenabo", "Bitte mindestens einen Bereich anhaken.")
+            return None, None
+        laender, themen = _angehakt(self.laender), _angehakt(self.themen)
+        hinweise = []
+        if themen and "zusatz" not in bereiche:
+            hinweise.append("Themen sind angehakt, der Bereich „Zusatzdaten“ aber nicht – die Themen werden "
+                            "nicht geladen.")
+        if laender and not any(b in bereiche for b in G.NACH_LAND):
+            hinweise.append("Bundesländer sind angehakt, ALKIS/ATKIS aber nicht – die Bundesländer werden "
+                            "nicht geladen.")
+        if hinweise and QMessageBox.question(self, "Geodatenabo", "\n\n".join(hinweise) + "\n\nTrotzdem fortfahren?") \
+                != QMessageBox.StandardButton.Yes:
+            return None, None
+        return self.server_abo, G.Auswahl(bereiche, self.format_abo.currentData(), laender, themen)
+
+    def starten(self, modus: str):
+        server, auswahl = self._server_und_auswahl()
+        ziel = self.ziel.text().strip()
+        if auswahl is None:
+            return
+        if not ziel:
+            QMessageBox.warning(self, "Geodatenabo", "Bitte einen Zielordner wählen.")
+            return
+        self._einstellungen_speichern()
+        if modus == "pruefen":
+            self.tabelle.setRowCount(0)
+            self.zeilen = {}
+            self.lb_summe.setText("")
+        self.balken.setValue(0)
+        self.lb_fortschritt.setText("Prüfe …")
+        self.protokoll.appendPlainText(f"--- {'Prüfen' if modus == 'pruefen' else 'Herunterladen'} "
+                                       f"({self.reiter.tabText(self.reiter.currentIndex())}) ---")
+        self.aufgabe = GeodatenaboAufgabe(modus, server, Path(ziel), auswahl)
+        self.aufgabe.meldung.connect(self._melde)
+        self.aufgabe.fortschritt.connect(self._fortschritt)
+        self.aufgabe.paketbeginn.connect(self._paketbeginn)
+        self.aufgabe.paketende.connect(self._paketende)
+        self.aufgabe.fertig.connect(self._fertig)
+        QgsApplication.taskManager().addTask(self.aufgabe)
+        self._zustand()
+
+    def abbrechen(self):
+        if self.aufgabe is not None:
+            self.lb_fortschritt.setText("Wird abgebrochen … (die bereits geladenen Teile bleiben erhalten)")
+            self.aufgabe.cancel()
+
+    def _fortschritt(self, schritt: str, fertig: float, gesamt: float, rate: float):
+        if gesamt:
+            self.balken.setValue(int(1000 * fertig / gesamt))
+        if schritt == "pruefe":
+            self.lb_fortschritt.setText(f"Prüfe Paket {int(fertig)} von {int(gesamt)} …")
+        else:
+            teil = f"{SCHRITTE.get(schritt, schritt)}: {G.gb(fertig)} von {G.gb(gesamt)}"
+            if rate:
+                teil += f"  ({rate / 1e6:.1f} MB/s, noch {G.dauer((gesamt - fertig) / rate)})"
+            self.lb_fortschritt.setText(self._paket_text + "   " + teil)
+
+    def _paketbeginn(self, nr: int, anzahl: int, kurz: str):
+        self._paket_text = f"Paket {nr} von {anzahl}"
+        self._status(kurz, "wird geladen …")
+
+    def _paketende(self, kurz: str, status: str):
+        self._status(kurz, status)
+
+    def _status(self, kurz: str, text: str):
+        zeile = self.zeilen.get(kurz)
+        if zeile is not None:
+            self.tabelle.setItem(zeile, 2, QTableWidgetItem(text))
+
+    def _tabelle_fuellen(self, plan):
+        self.tabelle.setRowCount(len(plan.pakete))
+        self.zeilen = {}
+        for i, p in enumerate(plan.pakete):
+            self.zeilen[p.kurz] = i
+            self.tabelle.setItem(i, 0, QTableWidgetItem(p.kurz))
+            groesse = QTableWidgetItem(G.gb(p.groesse))
+            groesse.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+            self.tabelle.setItem(i, 1, groesse)
+            self.tabelle.setItem(i, 2, QTableWidgetItem(p.status or p.grund))
+        self.lb_summe.setText(
+            f"{len(plan.pakete)} Paket(e): {len(plan.laden)} zu laden ({G.gb(plan.zip_summe)} Download, "
+            f"{G.gb(plan.entpackt_summe)} entpackt), {len(plan.unveraendert)} unverändert. "
+            + (f"Platzbedarf {G.gb(plan.bedarf)}, frei {G.gb(plan.frei)}." if plan.laden else "")
+            + ("" if plan.platz_ok else "  ACHTUNG: Der Platz reicht nicht – anderen Zielordner wählen "
+                                        "oder weniger auswählen."))
+
+    def _fertig(self, aufgabe: GeodatenaboAufgabe):
+        self.aufgabe = None
+        self.balken.setValue(1000 if not aufgabe.fehler and not aufgabe.abgebrochen else self.balken.value())
+        self._zustand()
+        if aufgabe.plan is not None:
+            self.plan = aufgabe.plan
+            self._tabelle_fuellen(aufgabe.plan)
+        if aufgabe.fehler:
+            self.lb_fortschritt.setText("Fehler – Einzelheiten im Protokoll")
+            self._melde("ERROR", aufgabe.fehler)
+            self._meldeleiste("Geodatenabo: Fehler", aufgabe.fehler.splitlines()[-1], "Critical")
+            return
+        if aufgabe.abgebrochen:
+            self.lb_fortschritt.setText("Abgebrochen – beim nächsten Herunterladen wird an derselben Stelle "
+                                        "weitergemacht.")
+            return
+        if aufgabe.plan is not None and not aufgabe.plan.pakete:
+            self.lb_fortschritt.setText("Keine Daten für diese Auswahl gefunden.")
+            return
+        if aufgabe.modus == "pruefen":
+            self.lb_fortschritt.setText("Prüfung fertig – mit „Neue Daten herunterladen“ geht es weiter.")
+            return
+        e = aufgabe.ergebnis
+        text = (f"Fertig: {e.geladen} geladen/aktualisiert, {e.unveraendert} unverändert, {e.fehler} Fehler"
+                + (f", {e.wartend} warten (Daten in Benutzung)" if e.wartend else "") + f" – {G.dauer(e.dauer)}")
+        self.lb_fortschritt.setText(text)
+        self._melde("INFO", text + f". Die Daten liegen in {self.ziel.text().strip()}; zum Laden in die Karte die "
+                                   ".qlr-Datei eines Pakets in QGIS ziehen.")
+        self._meldeleiste("Geodatenabo", text, "Warning" if e.fehler else "Success")
+
+    def _meldeleiste(self, titel: str, text: str, stufe: str):
+        if self.iface is None:
+            return
+        from qgis.core import Qgis
+        ebene = getattr(getattr(Qgis, "MessageLevel", Qgis), stufe, None)
+        if ebene is None:
+            ebene = getattr(Qgis, stufe)
+        self.iface.messageBar().pushMessage(titel, text, ebene, 10)
