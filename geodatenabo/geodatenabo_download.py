@@ -54,7 +54,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from xml.sax.saxutils import escape
 
-VERSION = "2.4.0"
+VERSION = "2.4.1"
 SERVER_URL = "https://gisserver.gis-akademie.de:5011"
 SERVER_PFAD = "/extern"
 # Oeffentliche Demodaten (ALKIS/ATKIS Bremen) ohne Login, Port 443: manifest.json + Dateien in derselben Gliederung
@@ -145,14 +145,14 @@ def land_passt(land: str, muster: list[str]) -> bool:
     Sachsen_Anhalt, 'Sachsen-Anhalt'). Kein Teilstring - 'SN' darf nicht Sachsen-Anhalt und Niedersachsen treffen."""
     if not muster:
         return True
-    l = _normiert(land)
+    land_n = _normiert(land)
     for m in muster:
         if not m.strip():
             continue
         kz = LAND_ALIAS.get(m.strip().upper(), m.strip().upper())
-        if kz in ISO and _normiert(ISO[kz]) == l:
+        if kz in ISO and _normiert(ISO[kz]) == land_n:
             return True
-        if _normiert(m) == l:
+        if _normiert(m) == land_n:
             return True
     return False
 
@@ -303,8 +303,17 @@ def schreibe_json(pfad: Path, daten: dict) -> None:
     os.replace(tmp, pfad)
 
 
+def _ohne_zertifikatspruefung() -> ssl.SSLContext:
+    """Nur fuer die Kommandozeilen-Option --unsicher (ausdruecklich vom Nutzer gewaehlt, z. B. hinter einem
+    Proxy mit eigenem Zertifikat): TLS ohne Pruefung des Server-Zertifikats. Das QGIS-Plugin nutzt das nie."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
 def md5_datei(pfad: Path) -> str:
-    h = hashlib.md5()
+    h = hashlib.md5(usedforsecurity=False)          # Pruefsumme fuer den Vergleich, keine Sicherheit
     with open(pfad, "rb") as f:
         for block in iter(lambda: f.read(BLOCK), b""):
             h.update(block)
@@ -402,7 +411,7 @@ class Server:
         self.url = url.rstrip("/")
         self.wurzel = "/" + wurzel.strip("/")
         self.benutzer, self.passwort, self.otp = benutzer, passwort, otp
-        self.ctx = None if verify else ssl._create_unverified_context()
+        self.ctx = None if verify else _ohne_zertifikatspruefung()
         self.sid: str | None = None
         self.range_ok: bool | None = None
         self.md5_ok = True
@@ -564,7 +573,7 @@ class Server:
             log.info("    Fortsetzen abgelehnt (416) - Download beginnt von vorn")
             vorhanden = 0
             r = self._download(pfad)
-        h = hashlib.md5()
+        h = hashlib.md5(usedforsecurity=False)
         with r:
             fortsetzen = r.status == 206 and vorhanden > 0
             if vorhanden and not fortsetzen:
@@ -1388,7 +1397,8 @@ def _aufgabe_xml(befehl: str, argumente: str, arbeitsordner: str, intervall: str
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Laedt geaenderte Daten des Geodaten-Abos der GIS-Akademie (geodatenabo_download.py {VERSION}).</Description>
+    <Description>Laedt geaenderte Daten des Geodaten-Abos der GIS-Akademie
+      (geodatenabo_download.py {VERSION}).</Description>
   </RegistrationInfo>
   <Triggers>
     <CalendarTrigger>
@@ -1573,7 +1583,7 @@ def auswahl_abfragen(args, server: Server) -> None:
     args.format = _frage("Auswahl", "3", {"1": "fgdb", "2": "gpkg", "3": "beide"})
     if any(b in NACH_LAND for b in gewaehlt):
         eingabe = _eingabe("ALKIS/ATKIS nur fuer bestimmte Bundeslaender? Kuerzel mit Leerzeichen (z.B. NW BY), "
-                        "leer = alle: ").strip()
+                           "leer = alle: ").strip()
         args.laender = eingabe.split()
     if "zusatz" in gewaehlt:
         try:
@@ -1737,7 +1747,8 @@ def _main(args, argv: list[str]) -> int:
                 return 2
             args.benutzer = _eingabe("Benutzername: ").strip()
         if args.passwort_vergessen:
-            print("Gespeichertes Passwort geloescht." if passwort_vergessen(args.benutzer) else "Kein Passwort gespeichert.")
+            print("Gespeichertes Passwort geloescht." if passwort_vergessen(args.benutzer)
+                  else "Kein Passwort gespeichert.")
             return 0
         gespeichertes_pw = passwort_laden(args.benutzer)
         passwort = (args.passwort or os.environ.get("GEODATEN_PASSWORT") or os.environ.get("SYNO_PASSWORT")

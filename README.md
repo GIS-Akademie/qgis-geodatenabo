@@ -24,7 +24,7 @@ Ohne Plugin-Verzeichnis: den Ordner `geodatenabo` als Zip packen und über
 
 ## Bedienung
 
-Menü **Web → GIS-Akademie Geodatenabo** oder das Symbol in der Werkzeugleiste.
+Menü **Erweiterungen → GIS-Akademie Geodatenabo** oder das Symbol in der Werkzeugleiste.
 
 1. Reiter **Demodaten** oder **Geodaten-Abo** (Anmeldung mit den Zugangsdaten des Abos) wählen.
 2. Bereiche, Format, Bundesländer bzw. Themen und den Zielordner auswählen.

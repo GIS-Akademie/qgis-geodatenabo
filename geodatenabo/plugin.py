@@ -1,4 +1,4 @@
-"""Einbindung in QGIS: Menüeintrag unter Web und Knopf in der Werkzeugleiste."""
+"""Einbindung in QGIS: Menüeintrag unter Erweiterungen und Knopf in der Werkzeugleiste."""
 
 import os
 
@@ -18,14 +18,14 @@ class GeodatenaboPlugin:
         icon = QIcon(os.path.join(os.path.dirname(__file__), "icon.svg"))
         self.aktion = QAction(icon, "Geodatenabo laden / aktualisieren …", self.iface.mainWindow())
         self.aktion.triggered.connect(self.zeigen)
-        self.iface.addPluginToWebMenu(TITEL, self.aktion)
+        self.iface.addPluginToMenu(TITEL, self.aktion)
         self.iface.addToolBarIcon(self.aktion)
 
     def unload(self):
         if self.dialog is not None:
             self.dialog.close()
             self.dialog = None
-        self.iface.removePluginWebMenu(TITEL, self.aktion)
+        self.iface.removePluginMenu(TITEL, self.aktion)
         self.iface.removeToolBarIcon(self.aktion)
 
     def zeigen(self):

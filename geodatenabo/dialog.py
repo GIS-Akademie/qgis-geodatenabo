@@ -71,6 +71,31 @@ def _anhaken(liste: QListWidget, werte) -> None:
         item.setCheckState(GEPRUEFT if item.data(Qt.ItemDataRole.UserRole) in werte else OFFEN)
 
 
+ALLE = "*"
+
+
+def _auswahl_lesen(s, name: str) -> list[str]:
+    """Gespeicherte Länder/Themen. "*" = alle (auch künftig neue Themen). Bis Plugin 0.3 hieß eine leere Liste
+    "alle" (Schlüssel ohne _v2) - das wird beim ersten Lesen so übernommen."""
+    wert = s.value(SETTINGS + name + "_v2", None)
+    if wert is None:
+        return _liste(s.value(SETTINGS + name, [])) or [ALLE]
+    return _liste(wert)
+
+
+def _auswahl_wiederherstellen(liste: QListWidget, werte: list[str]) -> None:
+    if ALLE in werte:
+        for i in range(liste.count()):
+            liste.item(i).setCheckState(GEPRUEFT)
+    else:
+        _anhaken(liste, werte)
+
+
+def _auswahl_merken(liste: QListWidget) -> list[str]:
+    angehakt = _angehakt(liste)
+    return [ALLE] if liste.count() and len(angehakt) == liste.count() else angehakt
+
+
 def _formatwahl() -> QComboBox:
     box = QComboBox()
     for anzeige, wert in FORMATE:
@@ -88,6 +113,7 @@ class GeodatenaboDialog(QDialog):
         self.zeilen: dict[str, int] = {}
         self._paket_text = ""
         self._ziele = {DEMO: "", ABO: ""}
+        self._stellt_wieder_her = False
         self.setWindowTitle("GIS-Akademie Geodatenabo")
         self.resize(900, 900)
         self._aufbauen()
@@ -121,8 +147,8 @@ class GeodatenaboDialog(QDialog):
         self.bt_pruefen = QPushButton("Auf neue Daten prüfen")
         self.bt_pruefen.setToolTip("Vergleicht die Daten auf dem Server mit dem Zielordner. Es wird nichts geladen.")
         self.bt_laden = QPushButton("Neue Daten herunterladen")
-        self.bt_laden.setToolTip("Lädt alle neuen und geänderten Pakete und entpackt sie in den Zielordner. Unveränderte Daten werden "
-                                 "übersprungen – vorher prüfen ist nicht nötig.")
+        self.bt_laden.setToolTip("Lädt alle neuen und geänderten Pakete und entpackt sie in den Zielordner. "
+                                 "Unveränderte Daten werden übersprungen – vorher prüfen ist nicht nötig.")
         self.bt_abbrechen = QPushButton("Abbrechen")
         stil = self.style()
         self.bt_pruefen.setIcon(stil.standardIcon(QStyle.StandardPixmap.SP_BrowserReload))
@@ -268,10 +294,19 @@ class GeodatenaboDialog(QDialog):
         form = QFormLayout()
         form.addRow("Format", self.format_abo)
         raster.addLayout(form, 1, 0, 1, 2)
-        raster.addWidget(QLabel("Bundesländer (ALKIS/ATKIS) – nichts angehakt = alle"), 2, 0)
-        raster.addWidget(QLabel("Themen (Zusatzdaten) – nichts angehakt = alle"), 2, 1)
-        raster.addWidget(self.laender, 3, 0)
-        raster.addWidget(self.themen, 3, 1)
+        self.bt_alle_laender = QPushButton("Alle auswählen")
+        self.bt_alle_themen = QPushButton("Alle auswählen")
+        listen = (("Bundesländer (ALKIS/ATKIS)", self.laender, self.bt_alle_laender),
+                  ("Themen (Zusatzdaten)", self.themen, self.bt_alle_themen))
+        for spalte, (titel, liste, knopf) in enumerate(listen):
+            kopf = QHBoxLayout()
+            kopf.addWidget(QLabel(titel))
+            kopf.addStretch()
+            kopf.addWidget(knopf)
+            raster.addLayout(kopf, 2, spalte)
+            raster.addWidget(liste, 3, spalte)
+            knopf.clicked.connect(lambda _=False, li=liste: self._alle_umschalten(li))
+            liste.itemChanged.connect(lambda _=None, li=liste, bt=knopf: self._alle_knopf(li, bt))
         lay.addWidget(box)
         # Wer ein Thema bzw. Land anhakt, will diesen Bereich: Bereich automatisch mit anhaken (sonst würde die
         # Auswahl stillschweigend ignoriert)
@@ -281,8 +316,20 @@ class GeodatenaboDialog(QDialog):
         self.passwort.returnPressed.connect(self.verbinden)
         return seite
 
+    @staticmethod
+    def _alle_angehakt(liste: QListWidget) -> bool:
+        return liste.count() > 0 and len(_angehakt(liste)) == liste.count()
+
+    def _alle_umschalten(self, liste: QListWidget):
+        stand = OFFEN if self._alle_angehakt(liste) else GEPRUEFT
+        for i in range(liste.count()):
+            liste.item(i).setCheckState(stand)
+
+    def _alle_knopf(self, liste: QListWidget, knopf: QPushButton):
+        knopf.setText("Alle abwählen" if self._alle_angehakt(liste) else "Alle auswählen")
+
     def _bereich_mitnehmen(self, item, bereiche: list[str]):
-        if item.checkState() != GEPRUEFT:
+        if self._stellt_wieder_her or item.checkState() != GEPRUEFT:
             return
         boxen = [self.cb_bereich[b] for b in bereiche if b in self.cb_bereich]
         if boxen and not any(cb.isChecked() and cb.isEnabled() for cb in boxen):
@@ -300,7 +347,9 @@ class GeodatenaboDialog(QDialog):
             cb.setChecked(k in (_liste(s.value(SETTINGS + "bereiche_demo", [])) or ["atkis"]))
         for box, schluessel in ((self.format_demo, "format_demo"), (self.format_abo, "format_abo")):
             box.setCurrentIndex(max(box.findData(s.value(SETTINGS + schluessel, "gpkg")), 0))
-        _anhaken(self.laender, _liste(s.value(SETTINGS + "laender", [])))
+        self._stellt_wieder_her = True
+        _auswahl_wiederherstellen(self.laender, _auswahl_lesen(s, "laender"))
+        self._stellt_wieder_her = False
         self.benutzer.setText(s.value(SETTINGS + "benutzer", ""))
         self._zugang_geladen = False
         reiter = ABO if s.value(SETTINGS + "modus", "demo") == "abo" else DEMO
@@ -334,8 +383,9 @@ class GeodatenaboDialog(QDialog):
         s.setValue(SETTINGS + "format_demo", self.format_demo.currentData())
         s.setValue(SETTINGS + "format_abo", self.format_abo.currentData())
         s.setValue(SETTINGS + "benutzer", self.benutzer.text().strip())
-        s.setValue(SETTINGS + "laender", _angehakt(self.laender))
-        s.setValue(SETTINGS + "themen", _angehakt(self.themen))
+        s.setValue(SETTINGS + "laender_v2", _auswahl_merken(self.laender))
+        if self.themen.count():                        # Themen gibt es erst nach der Anmeldung
+            s.setValue(SETTINGS + "themen_v2", _auswahl_merken(self.themen))
         if self.server_abo is not None:
             s.setValue(SETTINGS + "bereiche", [k for k, cb in self.cb_bereich.items() if cb.isChecked()])
 
@@ -422,7 +472,10 @@ class GeodatenaboDialog(QDialog):
         self.themen.clear()
         for t in themen:
             _eintrag(self.themen, t.replace("_", " "), t)
-        _anhaken(self.themen, _liste(s.value(SETTINGS + "themen", [])))
+        self._stellt_wieder_her = True                 # gespeicherte Themen sollen den Bereich nicht anhaken
+        _auswahl_wiederherstellen(self.themen, _auswahl_lesen(s, "themen"))
+        self._stellt_wieder_her = False
+        self._alle_knopf(self.themen, self.bt_alle_themen)
         text = ", ".join(G.BEREICHE[b][1] for b in im_abo) or "keine Daten"
         self.lb_zugang.setText(f"Angemeldet als {server.benutzer}. Ihr Abo: {text}")
         self._zustand()
@@ -455,17 +508,18 @@ class GeodatenaboDialog(QDialog):
         if not bereiche:
             QMessageBox.warning(self, "Geodatenabo", "Bitte mindestens einen Bereich anhaken.")
             return None, None
-        laender, themen = _angehakt(self.laender), _angehakt(self.themen)
-        hinweise = []
-        if themen and "zusatz" not in bereiche:
-            hinweise.append("Themen sind angehakt, der Bereich „Zusatzdaten“ aber nicht – die Themen werden "
-                            "nicht geladen.")
-        if laender and not any(b in bereiche for b in G.NACH_LAND):
-            hinweise.append("Bundesländer sind angehakt, ALKIS/ATKIS aber nicht – die Bundesländer werden "
-                            "nicht geladen.")
-        if hinweise and QMessageBox.question(self, "Geodatenabo", "\n\n".join(hinweise) + "\n\nTrotzdem fortfahren?") \
-                != QMessageBox.StandardButton.Yes:
+        # Nichts angehakt heißt nichts (nicht "alle") - dafür gibt es "Alle auswählen"
+        fehlt = []
+        if any(b in bereiche for b in G.NACH_LAND) and not _angehakt(self.laender):
+            fehlt.append("ALKIS/ATKIS ist angehakt, aber kein Bundesland.")
+        if "zusatz" in bereiche and self.themen.count() and not _angehakt(self.themen):
+            fehlt.append("Zusatzdaten sind angehakt, aber kein Thema.")
+        if fehlt:
+            QMessageBox.warning(self, "Geodatenabo", "\n".join(fehlt) + "\n\nBitte anhaken oder „Alle auswählen“.")
             return None, None
+        # alle angehakt -> leere Liste an den Kern = alle (auch Themen, die später dazukommen)
+        laender = [] if self._alle_angehakt(self.laender) else _angehakt(self.laender)
+        themen = [] if self._alle_angehakt(self.themen) else _angehakt(self.themen)
         return self.server_abo, G.Auswahl(bereiche, self.format_abo.currentData(), laender, themen)
 
     def starten(self, modus: str):

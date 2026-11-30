@@ -3,24 +3,25 @@ name=GIS-Akademie Geodatenabo
 qgisMinimumVersion=3.22
 qgisMaximumVersion=4.99
 supportsQt6=True
-description=Lädt die Daten des Geodatenabos der GIS-Akademie (ALKIS, ATKIS, Zusatzdaten) und hält sie aktuell. Ohne Abo stehen Demodaten für Bremen zur Verfügung.
-about=Das Plugin lädt die ALKIS- und ATKIS-Daten aller Bundesländer sowie die Zusatzdaten des Geodatenabos der GIS-Akademie als GeoPackage (oder File-Geodatabase), entpackt sie und legt sie mit fertiger Symbolisierung (.qlr für QGIS, .lyrx für ArcGIS Pro) im Zielordner ab. Bei späteren Läufen werden nur geänderte Daten geladen (Vergleich über Größe und MD5-Prüfsumme); abgebrochene Downloads werden fortgesetzt.
+description=Download and update German ALKIS, ATKIS and additional datasets of the GIS-Akademie data subscription; demo data for Bremen without account. – Lädt die Daten des Geodatenabos der GIS-Akademie und hält sie aktuell.
+about=Downloads the German cadastral (ALKIS) and topographic (ATKIS) data of all federal states and the additional datasets of the GIS-Akademie data subscription as GeoPackage (or File Geodatabase), unpacks them and stores them with ready-made styling (.qlr for QGIS, .lyrx for ArcGIS Pro) in a folder of your choice. Later runs only download changed data (size and MD5 checksum); interrupted downloads are resumed.
+ Requirements and restrictions: the full data requires a paid user account of the GIS-Akademie data subscription. Without an account, the plugin downloads public demo data for Bremen (ALKIS and ATKIS). Data is downloaded from GIS-Akademie servers (gisserver.gis-akademie.de, download.gis-akademie.de). No additional software is needed. Data licenses: the license notes of the federal states and data sources shipped with each package apply.
 
- Voraussetzungen und Einschränkungen: Für die vollständigen Daten ist ein Benutzerkonto des Geodatenabos der GIS-Akademie nötig (kostenpflichtig). Ohne Konto lädt das Plugin Demodaten für Bremen (ALKIS und ATKIS), die öffentlich und ohne Anmeldung abrufbar sind. Die Daten kommen von Servern der GIS-Akademie (gisserver.gis-akademie.de, download.gis-akademie.de). Es werden keine weiteren Programme benötigt.
-
- Lizenzen der Daten: Es gelten die Lizenzhinweise der Bundesländer und Datenquellen, die mit jedem Paket ausgeliefert werden.
-version=0.3.0
+ Deutsch: Das Plugin lädt die ALKIS- und ATKIS-Daten aller Bundesländer sowie die Zusatzdaten des Geodatenabos der GIS-Akademie als GeoPackage (oder File-Geodatabase), entpackt sie und legt sie mit fertiger Symbolisierung (.qlr für QGIS, .lyrx für ArcGIS Pro) im Zielordner ab. Bei späteren Läufen werden nur geänderte Daten geladen (Vergleich über Größe und MD5-Prüfsumme); abgebrochene Downloads werden fortgesetzt.
+ Voraussetzungen und Einschränkungen: Für die vollständigen Daten ist ein kostenpflichtiges Benutzerkonto des Geodatenabos der GIS-Akademie nötig. Ohne Konto lädt das Plugin öffentliche Demodaten für Bremen (ALKIS und ATKIS). Die Daten kommen von Servern der GIS-Akademie (gisserver.gis-akademie.de, download.gis-akademie.de). Es werden keine weiteren Programme benötigt. Lizenzen der Daten: Es gelten die Lizenzhinweise der Bundesländer und Datenquellen, die mit jedem Paket ausgeliefert werden.
+version=0.3.1
 author=GIS-Akademie
 email=wieschmann@gis-akademie.de
-homepage=https://www.gis-akademie.de/gis/geodatenabo.html
+homepage=https://github.com/GIS-Akademie/qgis-geodatenabo
 tracker=https://github.com/GIS-Akademie/qgis-geodatenabo/issues
 repository=https://github.com/GIS-Akademie/qgis-geodatenabo
-tags=alkis,atkis,nas,download,germany,deutschland,bremen,geodaten,geopackage
-category=Web
-icon=icon.svg
+tags=alkis,atkis,nas,download,germany,cadastre,topography,geopackage,bremen
+category=Plugins
+icon=icon.png
 experimental=True
 deprecated=False
 changelog=
+ 0.3.1 - Menu entry under Plugins / Menüeintrag unter Erweiterungen; "Select all" for federal states and themes, nothing ticked now means nothing; English description, PNG icon, zip paths with "/" / „Alle auswählen“ für Bundesländer und Themen, nichts angehakt heißt jetzt nichts; englische Beschreibung, PNG-Symbol, Zip-Pfade mit "/".
  0.3.0 - ALKIS/ATKIS direkt im Landesordner (ohne zusätzlichen Paketordner, vorhandene Daten werden verschoben); Knöpfe „Auf neue Daten prüfen“ und „Neue Daten herunterladen“; Texte vereinfacht.
  0.2.0 - Zwei Reiter (Demodaten, Geodaten-Abo) mit eigenem Zielordner; klarere Schritte (1. Prüfen, was neu ist / 2. Herunterladen); mehr Platz für Paketliste und Protokoll; Daten werden nicht mehr automatisch in die Karte geladen.
  0.1.0 - Erste Version: Demodaten Bremen ohne Anmeldung, Geodatenabo mit Anmeldung, nur geänderte Daten laden, Fortsetzen nach Abbruch, Layer mit Symbolisierung in die Karte laden.
