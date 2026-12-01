@@ -344,7 +344,7 @@ class GeodatenaboDialog(QDialog):
         raster.addWidget(self.benutzer, 0, 1)
         raster.addWidget(QLabel("Passwort"), 1, 0)
         raster.addWidget(self.passwort, 1, 1)
-        raster.addWidget(self.bt_verbinden, 0, 2, 2, 1)
+        raster.addWidget(self.bt_verbinden, 1, 2)                # in der Zeile des Passworts
         raster.addWidget(self.merken, 2, 1)
         raster.addWidget(self.lb_zugang, 3, 0, 1, 3)
         lay.addLayout(raster)
