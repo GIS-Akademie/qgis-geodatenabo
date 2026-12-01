@@ -144,18 +144,24 @@ class GeodatenaboDialog(QDialog):
         # Hilfe: rundes Fragezeichen oben rechts in der Reiterleiste
         self.bt_hilfe = QPushButton("?")
         self.bt_hilfe.setToolTip("Hilfe")
-        self.bt_hilfe.setFixedSize(24, 24)
+        # Die Ecke ist nur so hoch wie die Reiterleiste (je nach Schrift und Bildschirmskalierung verschieden):
+        # der Kreis richtet sich danach, sonst wird er unten abgeschnitten
+        leiste = self.reiter.tabBar().sizeHint().height()
+        kreis = max(16, min(24, leiste - 8))
+        kreis -= kreis % 2
+        self.bt_hilfe.setFixedSize(kreis, kreis)
         self.bt_hilfe.setCursor(Qt.CursorShape.PointingHandCursor)
         self.bt_hilfe.setStyleSheet(
             "QPushButton { background-color: #1976d2; color: white; font-weight: bold; border: none;"
-            " border-radius: 12px; }"
+            f" border-radius: {kreis // 2}px; padding: 0; }}"
             "QPushButton:hover { background-color: #1e88e5; }"
             "QPushButton:pressed { background-color: #0d47a1; }")
         self.bt_hilfe.clicked.connect(self.hilfe_zeigen)
         ecke = QWidget()
+        ecke.setFixedHeight(leiste)
         ecke_lay = QHBoxLayout(ecke)
-        ecke_lay.setContentsMargins(0, 0, 2, 3)
-        ecke_lay.addWidget(self.bt_hilfe)
+        ecke_lay.setContentsMargins(0, 0, 2, max(4, leiste - kreis - 2))
+        ecke_lay.addWidget(self.bt_hilfe, 0, Qt.AlignmentFlag.AlignBottom)
         self.reiter.setCornerWidget(ecke, Qt.Corner.TopRightCorner)
         haupt.addWidget(self.reiter, 0)
 
