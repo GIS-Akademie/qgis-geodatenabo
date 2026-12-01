@@ -55,7 +55,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from xml.sax.saxutils import escape
 
-VERSION = "2.6.1"
+VERSION = "2.7.0"
 SERVER_URL = "https://gisserver.gis-akademie.de:5011"
 SERVER_PFAD = "/extern"
 # Oeffentliche Demodaten (ALKIS/ATKIS Bremen) ohne Login, Port 443: manifest.json + Dateien in derselben Gliederung
@@ -84,7 +84,10 @@ EINSTELLUNGEN = "geodatenabo_download.json"
 LOGDATEI = "geodatenabo_download.log"
 AUFGABE = "GIS-Akademie Geodatenabo-Download"
 APPDIR = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "GIS-Akademie" / "Geodatenabo-Download"
-KEIN_ZUGRIFF = {105, 402, 407}
+KEIN_ZUGRIFF = {105, 407}            # 402 = FileStation ausgelastet: ein Fehler, kein fehlendes Abo
+# Die geplante Aufgabe sendet das gespeicherte Passwort nur an diese Server (nicht an eine Adresse aus der
+# Einstellungsdatei im Zielordner - der kann auf einem gemeinsamen Laufwerk liegen)
+ERLAUBTE_SERVER = {SERVER_URL}
 BLOCK = 8 * 1024 * 1024
 GB = 1e9
 TIMEOUT = 120
@@ -158,8 +161,20 @@ def land_passt(land: str, muster: list[str]) -> bool:
     return False
 
 
+def verbindungsfehler_text(e: BaseException) -> str:
+    """Grund eines Verbindungsfehlers fuer den Nutzer: ein Zertifikatsproblem (Firmennetz mit TLS-Pruefung) ist
+    etwas anderes als ein gesperrter Port."""
+    grund = getattr(e, "reason", e)
+    if isinstance(grund, ssl.SSLError) or "CERTIFICATE" in str(grund).upper():
+        return ("Das Sicherheitszertifikat des Servers wurde nicht akzeptiert - im Firmennetz prüft vermutlich eine "
+                "Firewall die verschlüsselte Verbindung (bitte an Ihre IT wenden)")
+    return str(grund) or type(e).__name__
+
+
 def thema_passt(thema: str, muster: list[str]) -> bool:
-    return not muster or any(m.strip() and m.strip().lower() in thema.lower() for m in muster)
+    """Genau dieses Thema (Schreibweise egal: Gross/Klein, Leerzeichen/Unterstrich, Umlaute) - nicht "enthaelt",
+    sonst kaeme mit "Energie" auch "Erneuerbare_Energien" mit."""
+    return not muster or any(m.strip() and _normiert(m) == _normiert(thema) for m in muster)
 
 
 def interaktive_konsole() -> bool:
@@ -447,8 +462,10 @@ class Server:
         try:
             with self._oeffne({"api": "SYNO.API.Info", "version": 1, "method": "query",
                                "query": "SYNO.FileStation.List"}, cgi="query.cgi") as r:
+                self.fehlergrund = ""
                 return bool(json.loads(r.read().decode("utf-8")).get("success"))
-        except Exception:
+        except Exception as e:
+            self.fehlergrund = verbindungsfehler_text(e)
             return False
 
     def anmelden(self) -> None:
@@ -646,8 +663,10 @@ class ManifestQuelle(Server):
     def erreichbar(self) -> bool:
         try:
             self._lade_manifest()
+            self.fehlergrund = ""
             return True
-        except ServerFehler:
+        except ServerFehler as e:
+            self.fehlergrund = str(e)
             return False
 
     def anmelden(self) -> None:
@@ -1501,6 +1520,16 @@ def kern_bereitstellen() -> Path:
 _OHNE_FENSTER = getattr(subprocess, "CREATE_NO_WINDOW", 0)     # kein Konsolenfenster aus QGIS/ArcGIS Pro heraus
 
 
+def _schtasks(*argumente: str) -> subprocess.CompletedProcess:
+    """schtasks.exe aus dem Windows-Ordner (nicht ueber den Suchpfad), mit Zeitlimit und ohne Konsolenfenster."""
+    exe = Path(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows") / "System32" / "schtasks.exe"
+    try:
+        return subprocess.run([str(exe), *argumente], capture_output=True, text=True, errors="replace", timeout=30,
+                              creationflags=_OHNE_FENSTER)
+    except (OSError, subprocess.SubprocessError) as e:
+        return subprocess.CompletedProcess([str(exe), *argumente], 1, "", str(e))
+
+
 def aufgabe_befehl(ziel: Path, starter: str | Path | None = None, python: str | Path | None = None,
                    skript: str | Path | None = None) -> tuple[str, str, str]:
     """(Programm, Argumente, Arbeitsordner) fuer die Aufgabe: ueber den Starter Geodaten_laden.cmd, wenn er
@@ -1524,8 +1553,7 @@ def aufgabe_einrichten(ziel: Path, intervall: str, uhrzeit: str, starter: str | 
     APPDIR.mkdir(parents=True, exist_ok=True)
     xml = APPDIR / "aufgabe.xml"
     xml.write_text(_aufgabe_xml(befehl, argumente, ordner, intervall, uhrzeit), encoding="utf-16")
-    p = subprocess.run(["schtasks", "/Create", "/TN", AUFGABE, "/XML", str(xml), "/F"],
-                       capture_output=True, text=True, errors="replace", creationflags=_OHNE_FENSTER)
+    p = _schtasks("/Create", "/TN", AUFGABE, "/XML", str(xml), "/F")
     if p.returncode != 0:
         raise OSError(f"Aufgabe konnte nicht angelegt werden: {(p.stderr or p.stdout).strip()}")
     log.info(f"Geplante Aufgabe '{AUFGABE}' angelegt: {intervall} um {uhrzeit} Uhr "
@@ -1533,9 +1561,14 @@ def aufgabe_einrichten(ziel: Path, intervall: str, uhrzeit: str, starter: str | 
 
 
 def aufgabe_entfernen() -> bool:
-    p = subprocess.run(["schtasks", "/Delete", "/TN", AUFGABE, "/F"], capture_output=True, text=True, errors="replace",
-                       creationflags=_OHNE_FENSTER)
-    return p.returncode == 0
+    if os.name != "nt":
+        return False
+    entfernt = _schtasks("/Delete", "/TN", AUFGABE, "/F").returncode == 0
+    try:
+        (APPDIR / "aufgabe.xml").unlink()
+    except OSError:
+        pass
+    return entfernt
 
 
 # ---------------------------------------------------------------------------
@@ -1748,10 +1781,30 @@ def main(argv: list[str] | None = None) -> int:
         return _main(args, argv)
     except RuntimeError as e:
         print(f"\nFEHLER: {e}")
+        _notprotokoll(args, e)
         return 2
+    except Exception as e:                                   # unter pythonw gaebe es sonst keinerlei Spur
+        if not args.automatisch:
+            raise
+        log.exception("Unerwarteter Fehler")
+        _notprotokoll(args, e)
+        return 1
     except KeyboardInterrupt:
         print("\nAbgebrochen.")
         return 130
+
+
+def _notprotokoll(args, fehler: BaseException) -> None:
+    """Geplante Aufgabe: Fehler zusaetzlich in APPDIR festhalten - das Protokoll im Zielordner gibt es nicht, wenn
+    z. B. das Laufwerk fehlt."""
+    if not getattr(args, "automatisch", False):
+        return
+    try:
+        APPDIR.mkdir(parents=True, exist_ok=True)
+        with open(APPDIR / "aufgabe_fehler.log", "a", encoding="utf-8") as f:
+            f.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}  {args.ziel}  {type(fehler).__name__}: {fehler}\n")
+    except OSError:
+        pass
 
 
 def _main(args, argv: list[str]) -> int:
@@ -1796,6 +1849,10 @@ def _main(args, argv: list[str]) -> int:
                     else gespeichert.get(k, VORGABEN.get(k)))
     rm = KonsolenRueckmeldung()
     protokoll_einrichten(ziel, args.log_stufe, rm)
+    if args.automatisch and "--server" not in argv and args.server not in ERLAUBTE_SERVER:
+        log.error(f"Die Serveradresse in {ziel / EINSTELLUNGEN} ist nicht die des Geodatenabos ({args.server}) - "
+                  "es wird nichts gesendet. Bitte die automatische Aktualisierung neu einrichten.")
+        return 2
 
     if args.demo:
         # oeffentliche Demodaten: kein Benutzer, kein Passwort, nichts wird gespeichert
@@ -1936,12 +1993,19 @@ def _lauf(args, server: Server, ziel: Path, rm: Rueckmeldung) -> int:
 #         einstellungen, ende (immer zuletzt; "ok", "fehler" und je nach Aktion weitere Angaben)
 # Das Passwort steht nur im Auftrag auf stdin - nie auf der Kommandozeile (dort waere es fuer andere sichtbar).
 
+def nicht_erreichbar_text(server, demo: bool = False) -> str:
+    """Meldung der Oberflaechen, wenn der Server nicht antwortet - mit dem Grund, soweit bekannt."""
+    grund = getattr(server, "fehlergrund", "")
+    if "Zertifikat" in grund:
+        return f"Server nicht erreichbar: {grund}."
+    hinweis = "" if demo else " In Firmennetzen kann der Port 5011 gesperrt sein."
+    return f"Server nicht erreichbar. Internetverbindung prüfen.{hinweis}" + (f" (Grund: {grund})" if grund else "")
+
+
 def aufgabe_vorhanden() -> bool:
     if os.name != "nt":
         return False
-    p = subprocess.run(["schtasks", "/Query", "/TN", AUFGABE], capture_output=True, text=True, errors="replace",
-                       creationflags=_OHNE_FENSTER)
-    return p.returncode == 0
+    return _schtasks("/Query", "/TN", AUFGABE).returncode == 0
 
 
 INTERVALL_TEXT = {"taeglich": "täglich", "woechentlich": "wöchentlich (montags)", "monatlich": "monatlich (am 15.)"}
@@ -1950,7 +2014,7 @@ FORMAT_TEXT = {"gpkg": "GeoPackage", "fgdb": "File-Geodatabase", "beide": "GeoPa
 
 def auswahl_text(gesp: dict) -> str:
     """Gespeicherte Auswahl eines Zielordners in einer Zeile, z. B. fuer die Anzeige der geplanten Aufgabe."""
-    bereiche = [b for b in (gesp.get("bereich") or list(BEREICHE)) if b in BEREICHE]
+    bereiche = [b for b in bereiche_aus(gesp.get("bereich")) if b in BEREICHE]
     teile = [", ".join(BEREICHE[b][1] for b in bereiche), FORMAT_TEXT.get(gesp.get("format") or "beide", "")]
     if any(b in NACH_LAND for b in bereiche):
         teile.append(", ".join(gesp.get("laender") or []) or "alle Bundesländer")
@@ -1970,7 +2034,7 @@ def aufgabe_stand() -> dict | None:
     aufgabe.xml) und die Auswahl, die im Zielordner gespeichert ist. None, wenn es keine Aufgabe gibt."""
     if not aufgabe_vorhanden():
         return None
-    stand: dict = {"intervall": None, "uhrzeit": None, "ziel": None, "auswahl": None}
+    stand: dict = {"intervall": None, "uhrzeit": None, "ziel": None, "auswahl": None, "fehlt": None}
     try:
         from xml.sax.saxutils import unescape
         xml = unescape((APPDIR / "aufgabe.xml").read_text(encoding="utf-16"))
@@ -1980,6 +2044,9 @@ def aufgabe_stand() -> dict | None:
                 stand["intervall"] = intervall
         m = re.search(r"<StartBoundary>[^<]*T(\d\d:\d\d)", xml)
         stand["uhrzeit"] = m.group(1) if m else None
+        m = re.search(r"<Command>([^<]+)</Command>", xml)
+        if m and not Path(m.group(1)).is_file():       # z. B. nach einem QGIS-Update in einen neuen Ordner
+            stand["fehlt"] = m.group(1)
         m = re.search(r'--automatisch "([^"]+)"', xml)
         if m:
             text = m.group(1)
@@ -1998,6 +2065,9 @@ def aufgabe_stand() -> dict | None:
         teile.append(f"für {stand['ziel']}")
     stand["text"] = "Eingerichtet" + (": " + " ".join(teile) if teile else "") + "." \
         + (f" Auswahl: {stand['auswahl']}." if stand["auswahl"] else "")
+    if stand["fehlt"]:
+        stand["text"] = (f"ACHTUNG: Die Aufgabe kann nicht laufen - ihr Programm fehlt ({stand['fehlt']}). Bitte "
+                         "erneut „Einrichten“ klicken. " + stand["text"])
     return stand
 
 
@@ -2059,7 +2129,9 @@ def hilfe(programm: str = "") -> list[tuple[str, str]]:
          "• Sie läuft nur, wenn Sie an Windows angemeldet sind (ein gesperrter Bildschirm genügt). Verpasste "
          "Termine werden nachgeholt.\n"
          "• Das Passwort wird dafür verschlüsselt gespeichert und ist nur für Ihr Windows-Konto lesbar.\n"
-         "• „Entfernen“ löscht die Aufgabe; die Daten bleiben erhalten.\n"
+         + ("• „Entfernen“ löscht die Aufgabe und das dafür gespeicherte Passwort; die Daten bleiben erhalten. "
+            "Bitte vor einer Deinstallation des Plugins ausführen, sonst läuft die Aufgabe weiter.\n" if qgis else
+            "• „Entfernen“ löscht die Aufgabe; die Daten bleiben erhalten.\n") +
          "Was die Aufgabe getan hat, steht in der Datei geodatenabo_download.log im Zielordner."),
         ("Welche Daten aktualisiert die Aufgabe?",
          "Die Aufgabe aktualisiert genau einen Zielordner mit genau einer Auswahl. Beides steht in der Zeile unter "
@@ -2095,13 +2167,18 @@ def abo_auswahl_speichern(ziel: Path, benutzer: str, auswahl: Auswahl, passwort:
     alt = lies_json(ziel / EINSTELLUNGEN) or {}
     werte = {k: alt.get(k, VORGABEN.get(k)) for k in AUSWAHL}
     werte.update(benutzer=benutzer, bereich=auswahl.bereiche, format=auswahl.format, laender=auswahl.laender,
-                 themen=auswahl.themen, mit_gesamt=auswahl.mit_gesamt)
+                 themen=auswahl.themen, mit_gesamt=auswahl.mit_gesamt, mit_bund=auswahl.mit_bund,
+                 server=SERVER_URL, server_pfad=SERVER_PFAD)
     einstellungen_speichern(ziel, argparse.Namespace(**werte))
     merke_ziel(ziel)
     if merken and passwort:
         passwort_speichern(benutzer, passwort)
         return "Passwort verschluesselt gespeichert (nur fuer Ihr Windows-Konto lesbar)"
-    if not merken and passwort_vergessen(benutzer):
+    if not merken and passwort_laden(benutzer) is not None:
+        if aufgabe_vorhanden():
+            return ("Das gespeicherte Passwort bleibt erhalten, weil die automatische Aktualisierung es braucht - "
+                    "zum Loeschen zuerst die automatische Aktualisierung entfernen")
+        passwort_vergessen(benutzer)
         return "Gespeichertes Passwort geloescht"
     return None
 
@@ -2167,7 +2244,10 @@ def _schnittstelle_auftrag(auftrag: dict, aus, rm: _SchnittstellenRueckmeldung) 
         if not passwort_laden(gesp["benutzer"]):
             return {"ok": False, "fehler": "Kein gespeichertes Passwort - einmal mit 'Passwort speichern' "
                                            "herunterladen."}
-        aufgabe_einrichten(ziel, auftrag.get("intervall", "monatlich"), auftrag.get("uhrzeit", "07:00"))
+        intervall, uhrzeit = auftrag.get("intervall") or "monatlich", auftrag.get("uhrzeit") or "07:00"
+        if intervall not in INTERVALL_TEXT or not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", uhrzeit):
+            return {"ok": False, "fehler": "Intervall oder Uhrzeit ungueltig (Uhrzeit als HH:MM)."}
+        aufgabe_einrichten(ziel, intervall, uhrzeit)
         merke_ziel(ziel)
         return {"ok": True, "aufgabe_text": (aufgabe_stand() or {}).get("text")}
 
@@ -2182,8 +2262,7 @@ def _schnittstelle_auftrag(auftrag: dict, aus, rm: _SchnittstellenRueckmeldung) 
         server = Server(auftrag.get("server") or SERVER_URL, auftrag.get("server_pfad") or SERVER_PFAD, benutzer,
                         passwort)
     if not server.erreichbar():
-        hinweis = "" if auftrag.get("quelle") == "demo" else " In Firmennetzen kann der Port 5011 gesperrt sein."
-        return {"ok": False, "fehler": f"Server nicht erreichbar. Internetverbindung pruefen.{hinweis}"}
+        return {"ok": False, "fehler": nicht_erreichbar_text(server, auftrag.get("quelle") == "demo")}
     try:
         try:
             server.anmelden()

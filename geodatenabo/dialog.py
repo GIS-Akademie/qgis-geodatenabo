@@ -5,6 +5,8 @@ Alles Netzwerk und Dateien läuft im Kern (geodatenabo_download.py, auch als Kom
 Oberfläche. Lange Arbeiten laufen als GeodatenaboAufgabe im Hintergrund.
 """
 
+from __future__ import annotations
+
 import html
 import os
 import sys
@@ -33,6 +35,7 @@ LAENDER_NAMEN = {"BW": "Baden-Württemberg", "BY": "Bayern", "BE": "Berlin", "BB
                  "HH": "Hamburg", "HE": "Hessen", "MV": "Mecklenburg-Vorpommern", "NI": "Niedersachsen",
                  "NW": "Nordrhein-Westfalen", "RP": "Rheinland-Pfalz", "SL": "Saarland", "SN": "Sachsen",
                  "ST": "Sachsen-Anhalt", "SH": "Schleswig-Holstein", "TH": "Thüringen"}
+KEINE = "-"
 INTERVALLE = [("täglich", "taeglich"), ("wöchentlich (montags)", "woechentlich"),
               ("monatlich (am 15.)", "monatlich")]
 SCHRITTE = {"pruefe": "Prüfe", "lade": "Lade", "entpacke": "Entpacke"}
@@ -82,10 +85,9 @@ ALLE = "*"
 def _auswahl_lesen(s, name: str) -> list[str]:
     """Gespeicherte Länder/Themen. "*" = alle (auch künftig neue Themen). Bis Plugin 0.3 hieß eine leere Liste
     "alle" (Schlüssel ohne _v2) - das wird beim ersten Lesen so übernommen."""
-    wert = s.value(SETTINGS + name + "_v2", None)
-    if wert is None:
+    if not s.contains(SETTINGS + name + "_v2"):
         return _liste(s.value(SETTINGS + name, [])) or [ALLE]
-    return _liste(wert)
+    return [w for w in _liste(s.value(SETTINGS + name + "_v2", [])) if w != KEINE]
 
 
 def _auswahl_wiederherstellen(liste: QListWidget, werte: list[str]) -> None:
@@ -97,8 +99,10 @@ def _auswahl_wiederherstellen(liste: QListWidget, werte: list[str]) -> None:
 
 
 def _auswahl_merken(liste: QListWidget) -> list[str]:
+    """Für QgsSettings: "*" = alle, "-" = bewusst nichts. Eine leere Liste käme nach einem QGIS-Neustart als
+    "nichts gespeichert" zurück und würde dann als "alle" gelesen."""
     angehakt = _angehakt(liste)
-    return [ALLE] if liste.count() and len(angehakt) == liste.count() else angehakt
+    return [ALLE] if liste.count() and len(angehakt) == liste.count() else angehakt or [KEINE]
 
 
 def _qgis_python() -> Path | None:
@@ -208,7 +212,6 @@ class GeodatenaboDialog(QDialog):
             " padding: 4px 16px; background-color: transparent; }"
             "QPushButton:hover { background-color: rgba(198, 40, 40, 0.10); }"
             "QPushButton:disabled { color: #a5a5a5; border-color: #c8c8c8; font-weight: normal; }")
-        self.bt_laden.setDefault(True)
         for b in (self.bt_pruefen, self.bt_laden, self.bt_abbrechen):
             b.setMinimumHeight(38)
         zeile.setContentsMargins(0, 6, 0, 6)
@@ -250,6 +253,11 @@ class GeodatenaboDialog(QDialog):
         teiler.setChildrenCollapsible(False)
         haupt.addWidget(teiler, 1)
 
+        # Kein Standardknopf: sonst löst Enter in einem Eingabefeld (z. B. nach dem Passwort) den Download aus
+        for knopf in self.findChildren(QPushButton):
+            knopf.setAutoDefault(False)
+            knopf.setDefault(False)
+        self.bt_ziel = bt_ziel
         self.reiter.currentChanged.connect(self._reiter_gewechselt)
         self.bt_pruefen.clicked.connect(lambda: self.starten("pruefen"))
         self.bt_laden.clicked.connect(lambda: self.starten("laden"))
@@ -448,8 +456,9 @@ class GeodatenaboDialog(QDialog):
         try:
             ordner = Path(ziel)
             ordner.mkdir(parents=True, exist_ok=True)
-            G.abo_auswahl_speichern(ordner, server.benutzer, auswahl, server.passwort, True)
+            G.abo_auswahl_speichern(ordner, server.benutzer, auswahl, None, True)
             G.aufgabe_einrichten(ordner, intervall, uhrzeit, python=python, skript=G.kern_bereitstellen())
+            G.passwort_speichern(server.benutzer, server.passwort)       # erst wenn es die Aufgabe gibt
         except (OSError, G.ServerFehler) as e:
             self._melde("ERROR", f"Automatische Aktualisierung nicht eingerichtet: {e}")
             self._automatik_anzeigen()
@@ -464,9 +473,12 @@ class GeodatenaboDialog(QDialog):
 
     def automatik_entfernen(self):
         entfernt = G.aufgabe_entfernen()
+        benutzer = self.benutzer.text().strip()
+        vergessen = bool(benutzer) and G.passwort_vergessen(benutzer)
         self._automatik_anzeigen()
-        self._melde("INFO", "Automatische Aktualisierung entfernt." if entfernt
-                    else "Es war keine automatische Aktualisierung eingerichtet.")
+        self._melde("INFO", ("Automatische Aktualisierung entfernt" if entfernt
+                             else "Es war keine automatische Aktualisierung eingerichtet")
+                    + ("; das dafür gespeicherte Passwort wurde gelöscht." if vergessen else "."))
 
     @staticmethod
     def _alle_angehakt(liste: QListWidget) -> bool:
@@ -554,8 +566,11 @@ class GeodatenaboDialog(QDialog):
     def _zustand(self):
         laeuft = self._laeuft()
         bereit = self.reiter.currentIndex() == DEMO or self.server_abo is not None
-        self.reiter.setEnabled(not laeuft)
+        self.reiter.tabBar().setEnabled(not laeuft)    # nicht das ganze QTabWidget: die Hilfe bleibt erreichbar
+        for i in range(self.reiter.count()):
+            self.reiter.widget(i).setEnabled(not laeuft)
         self.ziel.setEnabled(not laeuft)
+        self.bt_ziel.setEnabled(not laeuft)
         for w in (self.bt_pruefen, self.bt_laden):
             w.setEnabled(bereit and not laeuft)
         self.bt_auto_ein.setEnabled(self.server_abo is not None and not laeuft)
@@ -584,9 +599,14 @@ class GeodatenaboDialog(QDialog):
 
     def _ordner_oeffnen(self):
         ordner = self.ziel.text().strip()
-        if ordner:
+        if not ordner:
+            return
+        try:
             Path(ordner).mkdir(parents=True, exist_ok=True)
-            QDesktopServices.openUrl(QUrl.fromLocalFile(ordner))
+        except OSError as e:
+            QMessageBox.warning(self, "Geodatenabo", f"Der Ordner lässt sich nicht anlegen: {e}")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(ordner))
 
     def _melde(self, stufe: str, text: str):
         if stufe != "DEBUG":
@@ -597,30 +617,40 @@ class GeodatenaboDialog(QDialog):
         if not (self.benutzer.text().strip() and self.passwort.text()):
             QMessageBox.warning(self, "Geodatenabo", "Bitte Benutzer und Passwort eingeben.")
             return
+        if self.server_abo is not None:                # alte Sitzung nicht bis zum Zeitablauf offen lassen
+            try:
+                self.server_abo.abmelden()
+            except Exception:  # nosec B110 - Abmelden ist nur Höflichkeit
+                pass
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             server = G.Server(G.SERVER_URL, G.SERVER_PFAD, self.benutzer.text().strip(), self.passwort.text())
             if not server.erreichbar():
-                raise G.ServerFehler(f"Server nicht erreichbar ({G.SERVER_URL}). Internetverbindung prüfen; "
-                                     "in Firmennetzen kann der Port 5011 gesperrt sein.")
+                raise G.ServerFehler(G.nicht_erreichbar_text(server))
             server.anmelden()
             zugaenge = {b: G.bereich_zugang(server, b) for b in G.BEREICHE}
             themen = G.themen_auf_server(server) if zugaenge.get("zusatz") else []
-        except G.ServerFehler as e:
-            QApplication.restoreOverrideCursor()
+            formate = G.format_zugang(server, [b for b, z in zugaenge.items() if z])
+        except Exception as e:                         # auch Netzwerkfehler (Zeitüberschreitung, Abbruch, Proxy)
             self.server_abo = None
-            self.lb_zugang.setText(f"Anmeldung fehlgeschlagen: {e}")
+            self.lb_zugang.setText(f"Anmeldung fehlgeschlagen: {G.verbindungsfehler_text(e)}")
             self._zustand()
             return
-        QApplication.restoreOverrideCursor()
+        finally:
+            QApplication.restoreOverrideCursor()
         self.server_abo = server
+        self._formate_begrenzen(formate)
+        # A5: Die geplante Aufgabe hat eine eigene, mit DPAPI verschlüsselte Kopie des Passworts - nach einer
+        # Passwortänderung mitziehen, sonst scheitert die Aufgabe bei jedem Lauf
+        if os.name == "nt" and G.passwort_laden(server.benutzer) is not None:
+            G.passwort_speichern(server.benutzer, server.passwort)
         if self.merken.isChecked():
             if not zugang.speichern(self.benutzer.text().strip(), self.passwort.text()):
                 self._melde("WARNING", "Zugangsdaten konnten nicht in QGIS gespeichert werden")
         else:
             try:
                 zugang.vergessen()
-            except Exception:
+            except Exception:  # nosec B110 - nichts gespeichert oder Datenbank gesperrt
                 pass
         s = QgsSettings()
         gespeichert = set(_liste(s.value(SETTINGS + "bereiche", [])))
@@ -638,6 +668,18 @@ class GeodatenaboDialog(QDialog):
         text = ", ".join(G.BEREICHE[b][1] for b in im_abo) or "keine Daten"
         self.lb_zugang.setText(f"Angemeldet als {server.benutzer}. Ihr Abo: {text}")
         self._zustand()
+
+    def _formate_begrenzen(self, erlaubt: list[str]):
+        """Manche Zugänge enthalten nur ein Format: nur diese sind wählbar ("beides" nur mit beiden)."""
+        box = self.format_abo
+        for i in range(box.count()):
+            wert = box.itemData(i)
+            ok = not erlaubt or (wert in erlaubt if wert != "beide" else len(erlaubt) > 1)
+            eintrag = box.model().item(i)
+            if eintrag is not None:
+                eintrag.setEnabled(ok)
+            if not ok and box.currentIndex() == i:
+                box.setCurrentIndex(max(box.findData(erlaubt[0]), 0))
 
     # ------------------------------------------------------------------ Prüfen / Herunterladen
     def _server_und_auswahl(self):
@@ -748,7 +790,8 @@ class GeodatenaboDialog(QDialog):
             self._melde("ERROR", aufgabe.fehler)
             self._meldeleiste("Geodatenabo: Fehler", aufgabe.fehler.splitlines()[-1], "Critical")
             return
-        if aufgabe.abgebrochen:
+        if aufgabe.abgebrochen or aufgabe.plan is None or (aufgabe.modus == "laden" and aufgabe.plan.pakete
+                                                           and aufgabe.ergebnis is None):
             self.lb_fortschritt.setText("Abgebrochen – beim nächsten Herunterladen wird an derselben Stelle "
                                         "weitergemacht.")
             return

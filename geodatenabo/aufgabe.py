@@ -4,6 +4,8 @@ Der Kern meldet sich über eine Rueckmeldung; die leitet alles als Qt-Signal wei
 Arbeits-Thread und werden von Qt automatisch im Haupt-Thread zugestellt (der Dialog ändert die Oberfläche nur dort).
 """
 
+from __future__ import annotations
+
 import time
 import traceback
 from pathlib import Path
@@ -76,7 +78,7 @@ class GeodatenaboAufgabe(QgsTask):
             self.abgebrochen = True
             return True
         except (G.ServerFehler, G.PlatzFehler, OSError, RuntimeError) as e:
-            self.fehler = str(e)
+            self.fehler = str(e) or repr(e)
             return False
         except Exception:                              # unerwartet: vollständig ins Protokoll
             self.fehler = traceback.format_exc()
@@ -85,4 +87,6 @@ class GeodatenaboAufgabe(QgsTask):
             G.protokoll_einrichten(None)
 
     def finished(self, ok):
+        # Abbruch schon in der Warteschlange: run() lief nie, es gibt weder Plan noch Ergebnis
+        self.abgebrochen = self.abgebrochen or self.isCanceled()
         self.fertig.emit(self)

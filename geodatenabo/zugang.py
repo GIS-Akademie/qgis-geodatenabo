@@ -1,8 +1,12 @@
 """Zugangsdaten in der Authentifizierungs-Datenbank von QGIS (verschlüsselt mit dem QGIS-Hauptpasswort).
 
-Das Plugin speichert selbst kein Passwort: Benutzername und Passwort liegen als Konfiguration vom Typ "Basic"
-unter dem Namen NAME. QGIS fragt beim ersten Zugriff nach seinem Hauptpasswort bzw. legt es an.
+Benutzername und Passwort liegen als Konfiguration vom Typ "Basic" unter dem Namen NAME. QGIS fragt beim ersten
+Zugriff nach seinem Hauptpasswort bzw. legt es an. (Nur für die automatische Aktualisierung über die
+Windows-Aufgabenplanung legt der Kern zusätzlich eine mit Windows-DPAPI verschlüsselte Kopie des Passworts ab - die
+Aufgabe läuft außerhalb von QGIS und kommt an diese Datenbank nicht heran.)
 """
+
+from __future__ import annotations
 
 from qgis.core import QgsApplication, QgsAuthMethodConfig
 

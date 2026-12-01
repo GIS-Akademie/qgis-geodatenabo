@@ -1,5 +1,7 @@
 """Einbindung in QGIS: Menüeintrag unter Erweiterungen und Knopf in der Werkzeugleiste."""
 
+from __future__ import annotations
+
 import os
 
 from qgis.PyQt.QtGui import QIcon
@@ -23,7 +25,9 @@ class GeodatenaboPlugin:
 
     def unload(self):
         if self.dialog is not None:
+            self.dialog.abbrechen()                    # ein laufender Download soll nicht unsichtbar weiterlaufen
             self.dialog.close()
+            self.dialog.deleteLater()
             self.dialog = None
         self.iface.removePluginMenu(TITEL, self.aktion)
         self.iface.removeToolBarIcon(self.aktion)
