@@ -9,7 +9,7 @@ about=Downloads the German cadastral (ALKIS) and topographic (ATKIS) data of all
 
  Deutsch: Das Plugin lädt die ALKIS- und ATKIS-Daten aller Bundesländer sowie die Zusatzdaten des Geodatenabos der GIS-Akademie als GeoPackage (oder File-Geodatabase), entpackt sie und legt sie mit fertiger Symbolisierung (.qlr für QGIS, .lyrx für ArcGIS Pro) im Zielordner ab. Bei späteren Läufen werden nur geänderte Daten geladen (Vergleich über Größe und MD5-Prüfsumme); abgebrochene Downloads werden fortgesetzt.
  Voraussetzungen und Einschränkungen: Für die vollständigen Daten ist ein kostenpflichtiges Benutzerkonto des Geodatenabos der GIS-Akademie nötig. Ohne Konto lädt das Plugin öffentliche Demodaten für Bremen (ALKIS und ATKIS). Die Daten kommen von Servern der GIS-Akademie (gisserver.gis-akademie.de, download.gis-akademie.de). Es werden keine weiteren Programme benötigt. Lizenzen der Daten: Es gelten die Lizenzhinweise der Bundesländer und Datenquellen, die mit jedem Paket ausgeliefert werden.
-version=0.5.3
+version=0.5.4
 author=GIS-Akademie
 email=wieschmann@gis-akademie.de
 homepage=https://github.com/GIS-Akademie/qgis-geodatenabo
@@ -21,6 +21,7 @@ icon=icon.png
 experimental=True
 deprecated=False
 changelog=
+ 0.5.4 - Help window: coloured headings with separator lines. / Hilfefenster: farbige Überschriften mit Trennlinien.
  0.5.3 - "Anmelden" button in the password row. / Knopf „Anmelden“ in der Zeile des Passworts.
  0.5.2 - Help button no longer cut off at the bottom. / Hilfeknopf wird unten nicht mehr abgeschnitten.
  0.5.1 - Help explains exactly which data the scheduled update covers; round help button at the top right. / Hilfe erklärt genau, welche Daten die automatische Aktualisierung umfasst; runder Hilfeknopf oben rechts.
