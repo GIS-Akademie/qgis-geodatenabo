@@ -24,32 +24,59 @@ geaenderte Pakete werden neu geladen und ersetzen die alten Daten an Ort und Ste
 
 from __future__ import annotations
 
-import argparse
-import datetime as dt
-import glob
-import hashlib
-import http.client
-import io
-import json
-import logging
 import os
-import re
-import shutil
-import ssl
-import subprocess
 import sys
-import tempfile
-import threading
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-import zipfile
-from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
-from xml.sax.saxutils import escape
 
-VERSION = "3.0.0"
+
+def _openssl_von_qgis() -> None:
+    """Das Python von QGIS ausserhalb von QGIS (geplante Aufgabe): die OpenSSL-Bibliotheken liegen nicht neben
+    Python, sondern in <QGIS>\\bin - als DLL-Ordner anmelden. (In QGIS selbst und im Python von ArcGIS Pro ist das
+    nicht noetig und schadet nicht.)"""
+    if os.name != "nt":
+        return
+    ordner = os.path.join(os.path.dirname(os.path.dirname(sys.base_exec_prefix)), "bin")
+    try:
+        if any(n.lower().startswith("libcrypto") for n in os.listdir(ordner)):
+            os.add_dll_directory(ordner)
+    except OSError:
+        pass
+
+
+_openssl_von_qgis()
+try:
+    import ssl
+except ImportError:
+    # Die sitecustomize.py von QGIS meldet jeden Ordner aus dem Windows-Suchpfad (PATH) als DLL-Ordner an. Liegt dort
+    # ein anderes OpenSSL (PostgreSQL, PHP, Git ...), wird das falsche geladen und "import ssl" scheitert. Dann ohne
+    # site neu starten (-S): es gilt nur noch der Ordner von oben. Die Aufgabe wird inzwischen gleich so angelegt.
+    if __name__ != "__main__" or sys.flags.no_site:
+        raise
+    import subprocess as _sp
+    sys.exit(_sp.call([sys.executable, "-I", "-S", *sys.argv]))
+
+import argparse  # noqa: E402
+import datetime as dt  # noqa: E402
+import glob  # noqa: E402
+import hashlib  # noqa: E402
+import http.client  # noqa: E402
+import io  # noqa: E402
+import json  # noqa: E402
+import logging  # noqa: E402
+import re  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+import urllib.error  # noqa: E402
+import urllib.parse  # noqa: E402
+import urllib.request  # noqa: E402
+import zipfile  # noqa: E402
+from dataclasses import dataclass, field  # noqa: E402
+from pathlib import Path, PurePosixPath  # noqa: E402
+from xml.sax.saxutils import escape  # noqa: E402
+
+VERSION = "3.0.1"
 SERVER_URL = "https://gisserver.gis-akademie.de:5011"
 SERVER_PFAD = "/extern"
 # Oeffentliche Demodaten (ALKIS/ATKIS Bremen) ohne Login, Port 443: manifest.json + Dateien in derselben Gliederung
@@ -1554,11 +1581,14 @@ def _schtasks(*argumente: str) -> subprocess.CompletedProcess:
 def aufgabe_befehl(ziel: Path, python: str | Path | None = None,
                    skript: str | Path | None = None) -> tuple[str, str, str]:
     """(Programm, Argumente, Arbeitsordner) fuer die Aufgabe: dieses Skript (bzw. skript) mit pythonw.exe. In QGIS
-    und ArcGIS Pro ist sys.executable das GIS-Programm - dort das Python angeben (python=...)."""
+    und ArcGIS Pro ist sys.executable das GIS-Programm - dort das Python angeben (python=...).
+    -I: unabhaengig von Umgebungsvariablen und Benutzerpaketen; -S: ohne site/sitecustomize - die von QGIS meldet
+    jeden Ordner aus PATH als DLL-Ordner an, ein fremdes OpenSSL dort liesse "import ssl" scheitern (siehe oben)."""
     exe = Path(python or sys.executable)
     pyw = exe.with_name("pythonw.exe")
     skript = Path(skript or __file__).resolve()
-    return str(pyw if pyw.is_file() else exe), f"{_arg(skript)} --automatisch {_arg(ziel)}", str(skript.parent)
+    return (str(pyw if pyw.is_file() else exe), f"-I -S {_arg(skript)} --automatisch {_arg(ziel)}",
+            str(skript.parent))
 
 
 def aufgabe_einrichten(ziel: Path, intervall: str, uhrzeit: str, python: str | Path | None = None,
