@@ -15,7 +15,7 @@ Mit Angaben:
 
     python geodatenabo_download.py D:\\Daten --benutzer meinkonto --bereich atkis --format fgdb --laender NW HB
     python geodatenabo_download.py D:\\Daten --nur-pruefen
-    python geodatenabo_download.py D:\\Daten --aufgabe-einrichten woechentlich
+    python geodatenabo_download.py D:\\Daten --aufgabe-einrichten monatlich
     python geodatenabo_download.py D:\\Daten --automatisch          (so startet die geplante Aufgabe)
 
 Aktualisieren: Jede Lieferung traegt den Monat im Namen, auch wenn sich der Inhalt nicht geaendert hat.
@@ -45,6 +45,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -54,7 +55,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from xml.sax.saxutils import escape
 
-VERSION = "2.4.1"
+VERSION = "2.5.1"
 SERVER_URL = "https://gisserver.gis-akademie.de:5011"
 SERVER_PFAD = "/extern"
 # Oeffentliche Demodaten (ALKIS/ATKIS Bremen) ohne Login, Port 443: manifest.json + Dateien in derselben Gliederung
@@ -854,6 +855,21 @@ def bereich_zugang(server: Server, bereich: str) -> bool | None:
         raise
 
 
+def format_zugang(server: Server, bereiche: list[str] | None = None) -> list[str]:
+    """Formate (fgdb, gpkg), die das Login in mindestens einem der Bereiche sehen darf. Manche Zugaenge sind auf
+    ein Format beschraenkt (DSM-Rechte auf den Formatordnern) - eine Oberflaeche bietet dann nur dieses an."""
+    erlaubt = []
+    for wert, ordner in FORMATE.items():
+        for b in bereiche or list(BEREICHE):
+            try:
+                server.liste(BEREICHE[b][0], ordner)
+                erlaubt.append(wert)
+                break
+            except ServerFehler:
+                continue
+    return erlaubt
+
+
 def landesordner(gruppe: Path, schluessel: str) -> Path:
     """Zielordner eines ALKIS/ATKIS-Pakets: der Landesordner selbst (z. B. ALKIS_DATEN/GPKG/Bremen), ein
     GESAMT-Paket daneben in <Land>_GESAMT."""
@@ -895,6 +911,24 @@ def landesablage_umstellen(gruppe: Path, fmt: str) -> bool:
     return True
 
 
+def themen_auf_server(server: Server) -> list[str]:
+    """Themen der Zusatzdaten, die das Login sieht (Ordner unter FGDB/GPKG und vorhandene Sonderablagen) - fuer
+    die Auswahl in einer Oberflaeche."""
+    wurzel = BEREICHE["zusatz"][0]
+    themen: set[str] = set()
+    for fmt in FORMATE.values():
+        try:
+            themen |= {e.name for e in server.liste(wurzel, fmt) if e.ist_ordner}
+        except ServerFehler:
+            pass
+    try:
+        vorhanden = {e.name for e in server.liste(wurzel) if e.ist_ordner}
+        themen |= {o for o in SONDERABLAGEN.get("zusatz", ()) if o in vorhanden}
+    except ServerFehler:
+        pass
+    return sorted(themen)
+
+
 def finde_pakete(server: Server, ziel: Path, bereiche: list[str], formate: list[str], laender: list[str],
                  themen: list[str], mit_gesamt: bool, mit_bund: bool) -> list[Paket]:
     heute = dt.date.today().strftime("%Y_%m")
@@ -911,6 +945,9 @@ def finde_pakete(server: Server, ziel: Path, bereiche: list[str], formate: list[
             except ServerFehler as e:
                 if e.code == 408:
                     log.debug(f"{titel}/{fmt}: nicht vorhanden")
+                elif e.code in KEIN_ZUGRIFF:
+                    log.warning(f"{titel} im Format {fmt}: nicht in Ihrem Zugang enthalten (keine Berechtigung) - "
+                                "anderes Format waehlen")
                 else:
                     log.warning(f"{titel}/{fmt}: {e}")
                 continue
@@ -1390,7 +1427,7 @@ def _aufgabe_xml(befehl: str, argumente: str, arbeitsordner: str, intervall: str
         "taeglich": "<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>",
         "woechentlich": "<ScheduleByWeek><DaysOfWeek><Monday /></DaysOfWeek><WeeksInterval>1</WeeksInterval>"
                         "</ScheduleByWeek>",
-        "monatlich": "<ScheduleByMonth><DaysOfMonth><Day>10</Day></DaysOfMonth><Months><January /><February />"
+        "monatlich": "<ScheduleByMonth><DaysOfMonth><Day>15</Day></DaysOfMonth><Months><January /><February />"
                      "<March /><April /><May /><June /><July /><August /><September /><October /><November />"
                      "<December /></Months></ScheduleByMonth>",
     }[intervall]
@@ -1440,24 +1477,26 @@ def _arg(text) -> str:
     return '"' + s + "\\" * (len(s) - len(s.rstrip("\\"))) + '"'
 
 
-def aufgabe_befehl(ziel: Path, starter: str | Path | None = None) -> tuple[str, str, str]:
+def aufgabe_befehl(ziel: Path, starter: str | Path | None = None,
+                   python: str | Path | None = None) -> tuple[str, str, str]:
     """(Programm, Argumente, Arbeitsordner) fuer die Aufgabe: ueber den Starter Geodaten_laden.cmd, wenn er
-    angegeben ist oder das Skript so gestartet wurde. Eine Oberflaeche in QGIS/ArcGIS Pro muss den Starter angeben -
-    dort ist sys.executable das GIS-Programm, kein Python."""
+    angegeben ist oder das Skript so gestartet wurde, sonst dieses Skript mit Python. In QGIS/ArcGIS Pro ist
+    sys.executable das GIS-Programm - dort den Starter oder das Python (python=...) angeben."""
     starter = starter or os.environ.get("GEODATEN_START")
     if starter and Path(starter).is_file():
         return (os.environ.get("ComSpec", "cmd.exe"), f'/c "{_arg(starter)} --automatisch {_arg(ziel)}"',
                 str(Path(starter).parent))
-    exe = Path(sys.executable)
+    exe = Path(python or sys.executable)
     pyw = exe.with_name("pythonw.exe")
     skript = Path(__file__).resolve()
     return str(pyw if pyw.is_file() else exe), f"{_arg(skript)} --automatisch {_arg(ziel)}", str(skript.parent)
 
 
-def aufgabe_einrichten(ziel: Path, intervall: str, uhrzeit: str, starter: str | Path | None = None) -> None:
+def aufgabe_einrichten(ziel: Path, intervall: str, uhrzeit: str, starter: str | Path | None = None,
+                       python: str | Path | None = None) -> None:
     if os.name != "nt":
         raise OSError("Die geplante Aufgabe gibt es nur unter Windows")
-    befehl, argumente, ordner = aufgabe_befehl(ziel, starter)
+    befehl, argumente, ordner = aufgabe_befehl(ziel, starter, python)
     APPDIR.mkdir(parents=True, exist_ok=True)
     xml = APPDIR / "aufgabe.xml"
     xml.write_text(_aufgabe_xml(befehl, argumente, ordner, intervall, uhrzeit), encoding="utf-16")
@@ -1653,9 +1692,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--reserve", type=float, metavar="GB", help="Sicherheitsreserve auf dem Laufwerk (Standard 20)")
     p.add_argument("--automatisch", action="store_true",
                    help="ohne Rueckfragen mit den gespeicherten Einstellungen (fuer die geplante Aufgabe)")
-    p.add_argument("--aufgabe-einrichten", nargs="?", const="woechentlich", metavar="INTERVALL",
+    p.add_argument("--aufgabe-einrichten", nargs="?", const="monatlich", metavar="INTERVALL",
                    choices=("taeglich", "woechentlich", "monatlich"),
-                   help="geplante Aufgabe anlegen: taeglich, woechentlich (Standard) oder monatlich")
+                   help="geplante Aufgabe anlegen: taeglich, woechentlich oder monatlich (am 15., Standard)")
     p.add_argument("--uhrzeit", default="02:00", help="Uhrzeit der Aufgabe (Standard 02:00)")
     p.add_argument("--aufgabe-entfernen", action="store_true", help="geplante Aufgabe loeschen")
     p.add_argument("--passwort-vergessen", action="store_true", help="gespeichertes Passwort loeschen")
@@ -1781,8 +1820,8 @@ def _main(args, argv: list[str]) -> int:
             auswahl_abfragen(args, server)
         einrichten = args.aufgabe_einrichten
         if dialog and not einrichten and neu_fragen and os.name == "nt" and not args.demo:
-            if _ja("Daten kuenftig automatisch aktualisieren (Windows-Aufgabe, woechentlich)?", False):
-                einrichten = "woechentlich"
+            if _ja("Daten kuenftig automatisch aktualisieren (Windows-Aufgabe, monatlich am 15.)?", False):
+                einrichten = "monatlich"
         if not args.nur_pruefen and not args.demo:
             einstellungen_speichern(ziel, args)
             merke_ziel(ziel)
@@ -1860,5 +1899,213 @@ def _lauf(args, server: Server, ziel: Path, rm: Rueckmeldung) -> int:
     return 1 if erg.fehler else 0
 
 
+# ---------------------------------------------------------------------------
+# Schnittstelle fuer Oberflaechen in anderen Programmen (ArcGIS-Pro-Add-in)
+# ---------------------------------------------------------------------------
+#
+# Aufruf: python geodatenabo_download.py --schnittstelle
+# stdin, erste Zeile: Auftrag als JSON, z. B. {"aktion": "laden", "quelle": "abo", "benutzer": ..., "passwort": ...}
+# stdin, danach: eine Zeile "abbrechen" bricht an der naechsten sicheren Stelle ab (ebenso das Ende von stdin,
+#        z. B. wenn das aufrufende Programm beendet wird)
+# stdout: je Zeile ein JSON-Objekt mit "typ": meldung, plan, paket, fortschritt, paket_fertig, anmeldung,
+#         einstellungen, ende (immer zuletzt; "ok", "fehler" und je nach Aktion weitere Angaben)
+# Das Passwort steht nur im Auftrag auf stdin - nie auf der Kommandozeile (dort waere es fuer andere sichtbar).
+
+def aufgabe_vorhanden() -> bool:
+    if os.name != "nt":
+        return False
+    p = subprocess.run(["schtasks", "/Query", "/TN", AUFGABE], capture_output=True, text=True)
+    return p.returncode == 0
+
+
+def abo_auswahl_speichern(ziel: Path, benutzer: str, auswahl: Auswahl, passwort: str | None,
+                          merken: bool) -> str | None:
+    """Nach einem erfolgreichen Abo-Lauf aus einer Oberflaeche: Auswahl wie die Kommandozeile im Ziel speichern (die
+    geplante Aufgabe liest sie), Ziel merken, Passwort speichern oder vergessen. Rueckgabe: Hinweis fuer den Nutzer."""
+    alt = lies_json(ziel / EINSTELLUNGEN) or {}
+    werte = {k: alt.get(k, VORGABEN.get(k)) for k in AUSWAHL}
+    werte.update(benutzer=benutzer, bereich=auswahl.bereiche, format=auswahl.format, laender=auswahl.laender,
+                 themen=auswahl.themen, mit_gesamt=auswahl.mit_gesamt)
+    einstellungen_speichern(ziel, argparse.Namespace(**werte))
+    merke_ziel(ziel)
+    if merken and passwort:
+        passwort_speichern(benutzer, passwort)
+        return "Passwort verschluesselt gespeichert (nur fuer Ihr Windows-Konto lesbar)"
+    if not merken and passwort_vergessen(benutzer):
+        return "Gespeichertes Passwort geloescht"
+    return None
+
+
+class _SchnittstellenRueckmeldung(Rueckmeldung):
+    def __init__(self, aus):
+        self.aus = aus
+        self.abbruch = threading.Event()
+        self._letzte: dict[str, float] = {}
+
+    def meldung(self, stufe: str, text: str) -> None:
+        if stufe != "DEBUG":
+            self.aus({"typ": "meldung", "stufe": stufe, "text": text})
+
+    def paket(self, nr: int, anzahl: int, paket: Paket) -> None:
+        self.aus({"typ": "paket", "nr": nr, "anzahl": anzahl, "kurz": paket.kurz})
+
+    def fortschritt(self, schritt: str, fertig: int, gesamt: int, rate: float) -> None:
+        jetzt = time.time()
+        if fertig < gesamt and jetzt - self._letzte.get(schritt, 0) < 0.25:
+            return
+        self._letzte[schritt] = jetzt
+        self.aus({"typ": "fortschritt", "schritt": schritt, "fertig": fertig, "gesamt": gesamt, "rate": rate})
+
+    def fortschritt_ende(self, schritt: str) -> None:
+        self._letzte.pop(schritt, None)
+        self.aus({"typ": "fortschritt_ende", "schritt": schritt})
+
+    def paket_fertig(self, paket: Paket) -> None:
+        self.aus({"typ": "paket_fertig", "kurz": paket.kurz, "status": paket.status})
+
+    def abbrechen(self) -> bool:
+        return self.abbruch.is_set()
+
+
+def _paket_json(p: Paket) -> dict:
+    return {"kurz": p.kurz, "bereich": p.bereich, "format": p.fmt, "gruppe": p.gruppe, "groesse": p.groesse,
+            "aktion": p.aktion, "grund": p.grund, "ordner": str(p.ordner)}
+
+
+def _schnittstelle_auftrag(auftrag: dict, aus, rm: _SchnittstellenRueckmeldung) -> dict:
+    """Fuehrt einen Auftrag aus; Rueckgabe = Inhalt der Ende-Zeile."""
+    aktion = auftrag.get("aktion")
+    benutzer = (auftrag.get("benutzer") or "").strip()
+    if aktion == "einstellungen":
+        ziel = letztes_ziel()
+        gesp = (lies_json(Path(ziel) / EINSTELLUNGEN) or {}) if ziel else {}
+        return {"ok": True, "version": VERSION, "ziel": ziel, "auswahl": gesp,
+                "passwort_gespeichert": bool(gesp.get("benutzer") and passwort_laden(gesp["benutzer"])),
+                "aufgabe": aufgabe_vorhanden()}
+    if aktion == "passwort_vergessen":
+        return {"ok": True, "geloescht": bool(benutzer and passwort_vergessen(benutzer))}
+    if aktion == "aufgabe_entfernen":
+        return {"ok": True, "entfernt": aufgabe_entfernen()}
+    if aktion == "aufgabe_einrichten":
+        ziel = Path(auftrag["ziel"])
+        gesp = lies_json(ziel / EINSTELLUNGEN) or {}
+        if not gesp.get("benutzer"):
+            return {"ok": False, "fehler": "In diesem Zielordner gibt es noch keine Auswahl - zuerst einmal "
+                                           "herunterladen."}
+        if not passwort_laden(gesp["benutzer"]):
+            return {"ok": False, "fehler": "Kein gespeichertes Passwort - einmal mit 'Passwort speichern' "
+                                           "herunterladen."}
+        aufgabe_einrichten(ziel, auftrag.get("intervall", "monatlich"), auftrag.get("uhrzeit", "07:00"))
+        merke_ziel(ziel)
+        return {"ok": True}
+
+    # Ab hier mit Server: anmelden, pruefen, laden
+    if auftrag.get("quelle") == "demo":
+        server: Server = ManifestQuelle(auftrag.get("demo_url") or DEMO_URL)
+        passwort = None
+    else:
+        passwort = auftrag.get("passwort") or (passwort_laden(benutzer) if benutzer else None)
+        if not (benutzer and passwort):
+            return {"ok": False, "fehler": "Bitte Benutzer und Passwort eingeben."}
+        server = Server(auftrag.get("server") or SERVER_URL, auftrag.get("server_pfad") or SERVER_PFAD, benutzer,
+                        passwort)
+    if not server.erreichbar():
+        hinweis = "" if auftrag.get("quelle") == "demo" else " In Firmennetzen kann der Port 5011 gesperrt sein."
+        return {"ok": False, "fehler": f"Server nicht erreichbar. Internetverbindung pruefen.{hinweis}"}
+    try:
+        try:
+            server.anmelden()
+        except ServerFehler as e:
+            if e.code == 400:
+                return {"ok": False, "fehler": "Anmeldung fehlgeschlagen: Benutzer oder Passwort falsch."}
+            raise
+        if aktion == "anmelden":
+            if auftrag.get("passwort_merken") and auftrag.get("passwort"):
+                passwort_speichern(benutzer, auftrag["passwort"])
+            zugaenge = {b: bereich_zugang(server, b) for b in BEREICHE}
+            themen = themen_auf_server(server) if zugaenge.get("zusatz") else []
+            return {"ok": True, "zugaenge": zugaenge, "themen": themen,
+                    "formate": format_zugang(server, [b for b, z in zugaenge.items() if z]),
+                    "passwort_gespeichert": passwort_laden(benutzer) is not None}
+        if aktion not in ("pruefen", "laden"):
+            return {"ok": False, "fehler": f"Unbekannte Aktion: {aktion}"}
+        ziel = Path(auftrag["ziel"]).expanduser()
+        ziel.mkdir(parents=True, exist_ok=True)
+        auswahl = Auswahl(auftrag.get("bereiche") or None, auftrag.get("format", "beide"),
+                          auftrag.get("laender") or [], auftrag.get("themen") or [],
+                          mit_gesamt=bool(auftrag.get("mit_gesamt")))
+        protokoll_einrichten(ziel, "INFO", rm)
+        with Sperre(ziel):
+            plan = plane(server, ziel, auswahl, reserve_gb=float(auftrag.get("reserve_gb", 20.0)), rm=rm)
+            aus({"typ": "plan", "pakete": [_paket_json(p) for p in plan.pakete], "zu_laden": len(plan.laden),
+                 "unveraendert": len(plan.unveraendert), "zip_summe": plan.zip_summe,
+                 "entpackt_summe": plan.entpackt_summe, "bedarf": plan.bedarf, "frei": plan.frei,
+                 "platz_ok": plan.platz_ok})
+            if aktion == "pruefen" or not plan.pakete:
+                return {"ok": True, "pakete": len(plan.pakete)}
+            if not plan.platz_ok:
+                return {"ok": False, "fehler": f"Speicherplatz reicht nicht: noetig {gb(plan.bedarf)}, frei "
+                                               f"{gb(plan.frei)}. Anderes Laufwerk waehlen oder weniger auswaehlen."}
+            erg = fuehre_aus(plan, server, sevenzip=finde_7zip(None), rm=rm)
+        hinweis = None
+        if auftrag.get("quelle") != "demo" and not erg.fehler and not erg.abgebrochen:
+            hinweis = abo_auswahl_speichern(ziel, benutzer, auswahl, auftrag.get("passwort"),
+                                            bool(auftrag.get("passwort_merken")))
+        return {"ok": not erg.fehler, "geladen": erg.geladen, "unveraendert": erg.unveraendert,
+                "fehler_anzahl": erg.fehler, "wartend": erg.wartend, "abgebrochen": erg.abgebrochen,
+                "dauer": erg.dauer, "pakete": [{"kurz": p.kurz, "status": p.status} for p in plan.pakete],
+                "hinweis": hinweis, "fehler": f"{erg.fehler} Paket(e) mit Fehler - siehe Protokoll"
+                if erg.fehler else None}
+    finally:
+        try:
+            server.abmelden()
+        except Exception:
+            pass
+        protokoll_einrichten(None)
+
+
+def schnittstelle(ein=None, aus_strom=None) -> int:
+    ein = ein or sys.stdin
+    aus_strom = aus_strom or sys.stdout
+    sperre = threading.Lock()
+
+    def aus(obj: dict) -> None:
+        with sperre:
+            aus_strom.write(json.dumps(obj, ensure_ascii=True) + "\n")
+            aus_strom.flush()
+
+    rm = _SchnittstellenRueckmeldung(aus)
+    try:
+        auftrag = json.loads(ein.readline() or "{}")
+    except ValueError as e:
+        aus({"typ": "ende", "ok": False, "fehler": f"Auftrag nicht lesbar: {e}"})
+        return 2
+
+    def lauscher():
+        for zeile in ein:
+            if zeile.strip().lower() == "abbrechen":
+                break
+        rm.abbruch.set()                                    # "abbrechen" oder stdin geschlossen
+
+    threading.Thread(target=lauscher, daemon=True).start()
+    try:
+        ende = _schnittstelle_auftrag(auftrag, aus, rm)
+    except Abgebrochen:
+        ende = {"ok": True, "abgebrochen": True}
+    except (ServerFehler, PlatzFehler, OSError, RuntimeError, KeyError) as e:
+        ende = {"ok": False, "fehler": str(e)}
+    except Exception as e:                                  # nichts darf ohne Ende-Zeile enden
+        ende = {"ok": False, "fehler": f"{type(e).__name__}: {e}"}
+    aus({"typ": "ende", **ende})
+    return 0 if ende.get("ok") else 1
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--schnittstelle"]:
+        try:
+            sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+        sys.exit(schnittstelle())
     sys.exit(main())

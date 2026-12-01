@@ -446,7 +446,7 @@ class GeodatenaboDialog(QDialog):
                                      "in Firmennetzen kann der Port 5011 gesperrt sein.")
             server.anmelden()
             zugaenge = {b: G.bereich_zugang(server, b) for b in G.BEREICHE}
-            themen = self._themen_lesen(server) if zugaenge.get("zusatz") else []
+            themen = G.themen_auf_server(server) if zugaenge.get("zusatz") else []
         except G.ServerFehler as e:
             QApplication.restoreOverrideCursor()
             self.server_abo = None
@@ -479,22 +479,6 @@ class GeodatenaboDialog(QDialog):
         text = ", ".join(G.BEREICHE[b][1] for b in im_abo) or "keine Daten"
         self.lb_zugang.setText(f"Angemeldet als {server.benutzer}. Ihr Abo: {text}")
         self._zustand()
-
-    @staticmethod
-    def _themen_lesen(server) -> list[str]:
-        wurzel = G.BEREICHE["zusatz"][0]
-        themen = set()
-        for fmt in ("FGDB", "GPKG"):
-            try:
-                themen |= {e.name for e in server.liste(wurzel, fmt) if e.ist_ordner}
-            except G.ServerFehler:
-                pass
-        try:
-            vorhanden = {e.name for e in server.liste(wurzel) if e.ist_ordner}
-            themen |= {o for o in G.SONDERABLAGEN.get("zusatz", ()) if o in vorhanden}
-        except G.ServerFehler:
-            pass
-        return sorted(themen)
 
     # ------------------------------------------------------------------ Prüfen / Herunterladen
     def _server_und_auswahl(self):
