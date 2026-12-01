@@ -44,6 +44,46 @@ class _Weiterleitung(G.Rueckmeldung):
         return self.a.isCanceled()
 
 
+class AnmeldeAufgabe(QgsTask):
+    """Anmeldung im Hintergrund: Server erreichbar?, anmelden, Bereiche/Themen/Formate des Zugangs lesen. Bei
+    gesperrtem Port wartet das bis zur Zeitüberschreitung - QGIS bleibt dabei bedienbar.
+    Ergebnis nach dem Ende: .fehler (Text) oder .server, .zugaenge, .themen, .formate."""
+
+    fertig = pyqtSignal(object)                        # die Aufgabe selbst
+
+    def __init__(self, benutzer: str, passwort: str, alte_sitzung=None):
+        super().__init__("Geodatenabo: Anmelden")
+        self.benutzer, self.passwort, self.alte_sitzung = benutzer, passwort, alte_sitzung
+        self.server = None
+        self.zugaenge: dict = {}
+        self.themen: list = []
+        self.formate: list = []
+        self.fehler = None
+
+    def run(self):
+        if self.alte_sitzung is not None:              # nicht bis zum Zeitablauf offen lassen
+            try:
+                self.alte_sitzung.abmelden()
+            except Exception:  # nosec B110 - Abmelden ist nur Höflichkeit
+                pass
+        try:
+            server = G.Server(G.SERVER_URL, G.SERVER_PFAD, self.benutzer, self.passwort)
+            if not server.erreichbar():
+                raise G.ServerFehler(G.nicht_erreichbar_text(server))
+            server.anmelden()
+            self.zugaenge = {b: G.bereich_zugang(server, b) for b in G.BEREICHE}
+            self.themen = G.themen_auf_server(server) if self.zugaenge.get("zusatz") else []
+            self.formate = G.format_zugang(server, [b for b, z in self.zugaenge.items() if z])
+            self.server = server
+            return True
+        except Exception as e:                         # auch Netzwerkfehler (Zeitüberschreitung, Abbruch, Proxy)
+            self.fehler = G.verbindungsfehler_text(e)
+            return False
+
+    def finished(self, ok):
+        self.fertig.emit(self)
+
+
 class GeodatenaboAufgabe(QgsTask):
     """modus 'pruefen': nur plane(); modus 'laden': plane() und fuehre_aus().
     Ergebnis nach dem Ende in .plan, .ergebnis, .fehler (Text) bzw. .abgebrochen."""

@@ -1,22 +1,16 @@
 #!/usr/bin/env python
-"""geodatenabo_download.py - Geodaten-Abo der GIS-Akademie herunterladen und aktuell halten.
+"""geodatenabo_download.py - Download-Kern fuer das Geodatenabo der GIS-Akademie.
 
-Laedt die Daten des Geodaten-Abos (ALKIS, ATKIS und - im Abo Plus - die Zusatzdaten) vom Server der
-GIS-Akademie (Synology, https://gisserver.gis-akademie.de:5011), entpackt sie und haelt sie aktuell.
-Welche Bereiche geladen werden koennen, ergibt sich allein aus dem Login. Es wird nur Python (ab 3.9)
-ohne Zusatzpakete benoetigt; der Starter Geodaten_laden.cmd findet es selbst (mitgeliefertes Python,
-ArcGIS Pro oder QGIS).
+Laedt die Daten des Geodatenabos (ALKIS, ATKIS und - im Abo Plus - die Zusatzdaten) vom Server der GIS-Akademie
+(Synology, https://gisserver.gis-akademie.de:5011) bzw. die oeffentlichen Demodaten, entpackt sie und haelt sie
+aktuell. Welche Bereiche geladen werden koennen, ergibt sich allein aus dem Login. Nur Python (ab 3.9) ohne
+Zusatzpakete.
 
-Einfachster Start - Doppelklick auf Geodaten_laden.cmd oder ohne Angaben, alles wird abgefragt:
+Das Skript ist der gemeinsame Kern der Oberflaechen und wird nicht von Hand bedient:
 
-    python geodatenabo_download.py
-
-Mit Angaben:
-
-    python geodatenabo_download.py D:\\Daten --benutzer meinkonto --bereich atkis --format fgdb --laender NW HB
-    python geodatenabo_download.py D:\\Daten --nur-pruefen
-    python geodatenabo_download.py D:\\Daten --aufgabe-einrichten monatlich
-    python geodatenabo_download.py D:\\Daten --automatisch          (so startet die geplante Aufgabe)
+    QGIS-Plugin          importiert das Modul (plane, fuehre_aus, ...)
+    ArcGIS-Pro-Add-in    startet es mit --schnittstelle (Auftrag als JSON-Zeile auf stdin, Ereignisse auf stdout)
+    Windows-Aufgabe      geodatenabo_download.py --automatisch <Zielordner>   (automatische Aktualisierung)
 
 Aktualisieren: Jede Lieferung traegt den Monat im Namen, auch wenn sich der Inhalt nicht geaendert hat.
 Ob sich etwas geaendert hat, wird deshalb ueber Groesse und MD5-Pruefsumme entschieden - nur wirklich
@@ -32,9 +26,9 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import getpass
 import glob
 import hashlib
+import http.client
 import io
 import json
 import logging
@@ -55,7 +49,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from xml.sax.saxutils import escape
 
-VERSION = "2.7.0"
+VERSION = "3.0.0"
 SERVER_URL = "https://gisserver.gis-akademie.de:5011"
 SERVER_PFAD = "/extern"
 # Oeffentliche Demodaten (ALKIS/ATKIS Bremen) ohne Login, Port 443: manifest.json + Dateien in derselben Gliederung
@@ -177,13 +171,6 @@ def thema_passt(thema: str, muster: list[str]) -> bool:
     return not muster or any(m.strip() and _normiert(m) == _normiert(thema) for m in muster)
 
 
-def interaktive_konsole() -> bool:
-    try:
-        return sys.stdout.isatty()
-    except Exception:
-        return False
-
-
 # ---------------------------------------------------------------------------
 # Schnittstelle zur Oberflaeche: Rueckmeldung, Abbruch, Fehlerarten, Protokoll
 # ---------------------------------------------------------------------------
@@ -237,33 +224,28 @@ def _pruefe_abbruch(rm: Rueckmeldung) -> None:
         raise Abgebrochen()
 
 
-class KonsolenRueckmeldung(Rueckmeldung):
-    """Die Kommandozeile: Protokollzeilen auf stdout, Fortschritt als ueberschriebene Zeile (nur in einer Konsole);
-    abgebrochen wird mit Strg+C."""
+class Unvollstaendig(IOError):
+    """Der Download endete, bevor die Datei vollstaendig war (Verbindung abgerissen)."""
 
-    def __init__(self):
-        self._letzte = 0.0
-        self._offen = False
 
-    def meldung(self, stufe: str, text: str) -> None:
-        sys.stdout.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {stufe:<7s} {text}\n")
-        sys.stdout.flush()
+# Pausen vor dem 2. und 3. Versuch eines Downloads nach einem Netzfehler (Sekunden)
+WIEDERHOLUNG_PAUSEN = (10, 30)
 
-    def fortschritt(self, schritt: str, fertig: int, gesamt: int, rate: float) -> None:
-        if schritt == "pruefe" or not interaktive_konsole():
-            return
-        if time.time() - self._letzte < 2 and fertig < gesamt:
-            return
-        self._letzte, self._offen = time.time(), True
-        rest = (gesamt - fertig) / rate if rate and gesamt else 0
-        sys.stdout.write(f"\r    {schritt} {fertig / max(gesamt, 1) * 100:5.1f}%  {gb(fertig)} / {gb(gesamt)}"
-                         + (f"  {rate / 1e6:6.1f} MB/s  Rest {dauer(rest)}   " if rate else "   "))
-        sys.stdout.flush()
 
-    def fortschritt_ende(self, schritt: str) -> None:
-        if self._offen and interaktive_konsole():
-            sys.stdout.write("\n")
-        self._letzte, self._offen = 0.0, False
+def netzfehler(e: BaseException) -> bool:
+    """Voruebergehender Verbindungsfehler, bei dem ein neuer Versuch lohnt (kein falsches Passwort, keine volle
+    Platte, kein 404)."""
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code >= 500
+    return isinstance(e, (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException,
+                          Unvollstaendig))
+
+
+def _warte(sekunden: float, rm: Rueckmeldung) -> None:
+    ende = time.time() + sekunden
+    while time.time() < ende:
+        _pruefe_abbruch(rm)
+        time.sleep(min(1.0, max(0.0, ende - time.time())))
 
 
 class _MeldungsHandler(logging.Handler):
@@ -317,15 +299,6 @@ def schreibe_json(pfad: Path, daten: dict) -> None:
     tmp = pfad.with_name(pfad.name + ".tmp")
     tmp.write_text(json.dumps(daten, indent=2, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, pfad)
-
-
-def _ohne_zertifikatspruefung() -> ssl.SSLContext:
-    """Nur fuer die Kommandozeilen-Option --unsicher (ausdruecklich vom Nutzer gewaehlt, z. B. hinter einem
-    Proxy mit eigenem Zertifikat): TLS ohne Pruefung des Server-Zertifikats. Das QGIS-Plugin nutzt das nie."""
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    return ctx
 
 
 def md5_datei(pfad: Path) -> str:
@@ -404,9 +377,12 @@ class ServerFehler(RuntimeError):
         self.code = code
 
 
-_DSM_FEHLER = {400: "Benutzername oder Passwort falsch", 401: "Konto gesperrt", 402: "Keine Berechtigung",
-               403: "2-Faktor-Code erforderlich (--otp)", 404: "2-Faktor-Code falsch",
-               406: "2-Faktor-Code erforderlich (--otp)", 407: "Keine Berechtigung", 408: "Ordner nicht gefunden",
+_DSM_FEHLER = {400: "Benutzername oder Passwort falsch", 401: "Konto gesperrt",
+               402: "Keine Berechtigung bzw. Server ausgelastet",
+               403: "Fuer dieses Konto ist die 2-Faktor-Anmeldung aktiv - das wird nicht unterstuetzt",
+               404: "2-Faktor-Code falsch",
+               406: "Fuer dieses Konto ist die 2-Faktor-Anmeldung aktiv - das wird nicht unterstuetzt",
+               407: "Keine Berechtigung", 408: "Ordner nicht gefunden",
                119: "Sitzung abgelaufen", 105: "Keine Berechtigung fuer diesen Ordner"}
 
 
@@ -422,12 +398,11 @@ class Eintrag:
 class Server:
     """Anmelden, Ordner auflisten, Pruefsummen, Dateien herunterladen - ueber SYNO.API.Auth / SYNO.FileStation."""
 
-    def __init__(self, url: str, wurzel: str, benutzer: str, passwort: str, otp: str | None = None,
-                 verify: bool = True):
+    def __init__(self, url: str, wurzel: str, benutzer: str, passwort: str):
         self.url = url.rstrip("/")
         self.wurzel = "/" + wurzel.strip("/")
-        self.benutzer, self.passwort, self.otp = benutzer, passwort, otp
-        self.ctx = None if verify else _ohne_zertifikatspruefung()
+        self.benutzer, self.passwort = benutzer, passwort
+        self.ctx = None                     # TLS-Kontext; None = Standard, das Server-Zertifikat wird geprueft
         self.sid: str | None = None
         self.range_ok: bool | None = None
         self.md5_ok = True
@@ -471,8 +446,6 @@ class Server:
     def anmelden(self) -> None:
         self.sid = None
         params = {"account": self.benutzer, "passwd": self.passwort, "session": "FileStation", "format": "sid"}
-        if self.otp:
-            params["otp_code"] = self.otp
         self.sid = self._api("SYNO.API.Auth", 6, "login", _post=True, **params).get("sid")
         if not self.sid:
             raise ServerFehler("Anmeldung fehlgeschlagen (keine Sitzung)")
@@ -565,14 +538,33 @@ class Server:
             return sum(i.file_size for i in infos), len(infos)
 
     def hole(self, pfad: str, ziel: Path, groesse: int = 0, mtime: int = 0,
-             rm: Rueckmeldung = KEINE_RUECKMELDUNG) -> str:
+             rm: Rueckmeldung = KEINE_RUECKMELDUNG, merken: bool = False) -> str:
         """Download mit Fortschritt; eine vorhandene Teildatei wird fortgesetzt, aber nur, wenn sie von derselben
         Serverdatei stammt (Groesse und Aenderungszeit stehen in <teil>.info). Rueckgabe: MD5 der Datei.
-        Abbruch (rm.abbrechen) nach jedem Block: die Teildatei bleibt und wird beim naechsten Mal fortgesetzt."""
+        Abbruch (rm.abbrechen) nach jedem Block: die Teildatei bleibt und wird beim naechsten Mal fortgesetzt.
+        Nach einem Netzfehler wird zweimal neu angesetzt (an der Teildatei).
+        merken=True: neben der fertigen Datei bleibt <datei>.info - liegt sie beim naechsten Mal noch da (Abbruch
+        beim Entpacken), wird sie verwendet statt neu geladen."""
+        for versuch in range(len(WIEDERHOLUNG_PAUSEN) + 1):
+            try:
+                return self._hole(pfad, ziel, groesse, mtime, rm, merken)
+            except Exception as e:
+                if not netzfehler(e) or versuch == len(WIEDERHOLUNG_PAUSEN):
+                    raise
+                pause = WIEDERHOLUNG_PAUSEN[versuch]
+                log.warning(f"    Verbindung unterbrochen ({verbindungsfehler_text(e)}) - neuer Versuch in {pause} s")
+                _warte(pause, rm)
+        raise AssertionError("unerreichbar")
+
+    def _hole(self, pfad: str, ziel: Path, groesse: int, mtime: int, rm: Rueckmeldung, merken: bool) -> str:
         ziel.parent.mkdir(parents=True, exist_ok=True)
         teil = ziel.with_name(ziel.name + ".teil")
         info = teil.with_name(teil.name + ".info")
         herkunft = {"pfad": pfad, "groesse": groesse, "mtime": mtime}
+        if merken and groesse and ziel.is_file() and ziel.stat().st_size == groesse \
+                and lies_json(fertig_info(ziel)) == herkunft:
+            log.info("    ist bereits vollstaendig geladen (frueherer Lauf) - wird verwendet")
+            return md5_datei(ziel)
         vorhanden = teil.stat().st_size if teil.exists() else 0
         if vorhanden and (lies_json(info) != herkunft or (groesse and vorhanden > groesse)):
             log.info("    Teildatei stammt von einem anderen Stand der Serverdatei - Download beginnt von vorn")
@@ -580,7 +572,7 @@ class Server:
         if groesse and vorhanden == groesse:
             # Abbruch zwischen letztem Block und Umbenennen: Datei ist schon vollstaendig (Range waere 416)
             log.info("    Teildatei ist bereits vollstaendig")
-            return self._fertig(teil, ziel, info, md5_datei(teil))
+            return self._fertig(teil, ziel, info, md5_datei(teil), merken)
         schreibe_json(info, herkunft)
         headers = {"Range": f"bytes={vorhanden}-"} if vorhanden and self.range_ok is not False else {}
         try:
@@ -618,18 +610,31 @@ class Server:
             finally:
                 rm.fortschritt_ende("lade")
         if groesse and teil.stat().st_size != groesse:
-            raise IOError(f"Download unvollstaendig ({gb(teil.stat().st_size)} von {gb(groesse)}) "
-                          "- einfach erneut starten, es wird fortgesetzt")
-        return self._fertig(teil, ziel, info, h.hexdigest())
+            raise Unvollstaendig(f"Download unvollstaendig ({gb(teil.stat().st_size)} von {gb(groesse)}) "
+                                 "- einfach erneut starten, es wird fortgesetzt")
+        return self._fertig(teil, ziel, info, h.hexdigest(), merken)
 
     @staticmethod
-    def _fertig(teil: Path, ziel: Path, info: Path, md5: str) -> str:
-        if ziel.exists():
-            ziel.unlink()
-        teil.rename(ziel)
-        if info.exists():
+    def _fertig(teil: Path, ziel: Path, info: Path, md5: str, merken: bool = False) -> str:
+        os.replace(teil, ziel)
+        if merken and info.exists():
+            os.replace(info, fertig_info(ziel))        # Herkunft der fertigen Datei (siehe hole)
+        elif info.exists():
             info.unlink()
         return md5
+
+
+def fertig_info(datei: Path) -> Path:
+    """Merkzettel neben einem fertig geladenen Zip: von welcher Serverdatei es stammt."""
+    return datei.with_name(datei.name + ".info")
+
+
+def zip_entfernen(datei: Path) -> None:
+    for d in (datei, fertig_info(datei)):
+        try:
+            d.unlink()
+        except FileNotFoundError:
+            pass
 
 
 class ManifestQuelle(Server):
@@ -637,8 +642,8 @@ class ManifestQuelle(Server):
     Dateien liegen darunter in derselben Gliederung wie /extern. Fuer plane()/fuehre_aus() verhaelt sie sich wie die
     Synology (Ordner auflisten, Pruefsumme, Download mit Fortsetzen ueber HTTP-Range) - nur ohne Anmeldung."""
 
-    def __init__(self, url: str = DEMO_URL, verify: bool = True):
-        super().__init__(url, "/", "", "", verify=verify)
+    def __init__(self, url: str = DEMO_URL):
+        super().__init__(url, "/", "", "")
         self.basis = url.rstrip("/")
         self.umfang = "den Demodaten"
         self.md5_guenstig = True
@@ -1115,7 +1120,7 @@ def entscheide(p: Paket, server: Server, force: bool, rm: Rueckmeldung = KEINE_R
             return
         st = lies_json(p.status_datei)
     if force:
-        p.aktion, p.grund = "laden", "erneut (--force)"
+        p.aktion, p.grund = "laden", "erneut (alles neu laden)"
         return
     if not st or st.get("zustand") != "fertig" or not p.ordner.is_dir():
         p.aktion, p.grund = "laden", "neu"
@@ -1222,7 +1227,7 @@ def entpacke(zip_pfad: Path, ordner: Path, sevenzip: Path | None, rm: Rueckmeldu
         rm.fortschritt_ende("entpacke")
 
 
-def verarbeite(p: Paket, server: Server, behalte_zip: bool, sevenzip: Path | None, reserve: int,
+def verarbeite(p: Paket, server: Server, sevenzip: Path | None, reserve: int,
                rm: Rueckmeldung = KEINE_RUECKMELDUNG) -> bool:
     """Laden, pruefen, entpacken, tauschen. False = fertig, aber alte Daten noch in Benutzung.
     Abbruch nur beim Laden und Entpacken; danach (Begleitdateien, Tausch) laeuft es immer zu Ende."""
@@ -1241,24 +1246,31 @@ def verarbeite(p: Paket, server: Server, behalte_zip: bool, sevenzip: Path | Non
     zip_datei = p.ordner.parent / p.name
     if p.md5_server is None and server.md5_guenstig:
         p.md5_server = server.md5(p.pfad)
+    elif p.md5_server is None and p.md5_pfad:
+        # Liegt neben dem Zip eine .md5-Datei, kostet die Pruefung nichts: jeden Download damit pruefen
+        try:
+            m = MD5_RE.search(server.lies_text(p.md5_pfad))
+            p.md5_server = m.group(0).lower() if m else None
+        except Exception as e:
+            log.debug(f"{p.md5_pfad}: {e}")
     log.info(f"    lade {gb(p.groesse)} -> {zip_datei}")
-    md5 = server.hole(p.pfad, zip_datei, p.groesse, p.mtime, rm)
+    md5 = server.hole(p.pfad, zip_datei, p.groesse, p.mtime, rm, merken=True)
     if p.md5_server and md5 != p.md5_server:
-        zip_datei.unlink()
+        zip_entfernen(zip_datei)
         raise IOError(f"Pruefsumme stimmt nicht (Server {p.md5_server}, geladen {md5}) - bitte erneut starten")
     if not p.entpacken:
         # z. B. QGIS-Plugin: bleibt Zip (Erweiterungen -> Aus ZIP installieren), liegt im Paketordner
         p.neu_ordner.mkdir(parents=True)
         os.replace(zip_datei, p.neu_ordner / p.name)
+        zip_entfernen(zip_datei)
     else:
         log.info(f"    entpacke nach {p.ordner}" + ("" if sevenzip else " (Python)"))
-        entpacke(zip_datei, p.neu_ordner, sevenzip, rm)
-        if behalte_zip:
-            for alt in p.ordner.parent.glob(f"{glob.escape(p.schluessel)}_*.zip"):
-                if alt.name != p.name:
-                    alt.unlink()
-        else:
-            zip_datei.unlink()
+        try:
+            entpacke(zip_datei, p.neu_ordner, sevenzip, rm)
+        except zipfile.BadZipFile:
+            zip_entfernen(zip_datei)                   # defektes Zip nicht beim naechsten Mal wiederverwenden
+            raise
+        zip_entfernen(zip_datei)
     aus_zip = {_normiert(e.name) for e in p.neu_ordner.iterdir()}
     for b in p.begleit:
         # Liegt dieselbe Datei schon im Zip (auch in anderer Schreibweise: Thüringen/Thueringen), nicht doppelt
@@ -1357,6 +1369,15 @@ def plane(server: Server, ziel: Path, auswahl: Auswahl, force: bool = False, res
     Abbruch zwischen den Paketen (Abgebrochen)."""
     pakete = finde_pakete(server, ziel, bereiche_aus(auswahl.bereiche), auswahl.formate, auswahl.laender or [],
                           auswahl.themen or [], auswahl.mit_gesamt, auswahl.mit_bund)
+    # Zwei Pakete mit demselben Zielordner wuerden sich gegenseitig ueberschreiben (bei ALKIS/ATKIS gilt: ein Paket
+    # je Land und Format). Liegt auf dem Server doch ein zweites, wird nur das erste geladen - mit Warnung.
+    belegt: dict[Path, Paket] = {}
+    for p in list(pakete):
+        erstes = belegt.setdefault(p.ordner, p)
+        if erstes is not p:
+            log.warning(f"{p.kurz}: wird uebersprungen - auf dem Server liegt ein zweites Paket fuer denselben "
+                        f"Ordner wie {erstes.kurz}. Bitte der GIS-Akademie melden.")
+            pakete.remove(p)
     if pakete:
         log.info(f"{len(pakete)} Paket(e) auf dem Server - pruefe auf Aenderungen ...")
     try:
@@ -1376,7 +1397,7 @@ def plane(server: Server, ziel: Path, auswahl: Auswahl, force: bool = False, res
             continue
         try:
             p.entpackt, p.eintraege = server.zipinfo(p.pfad, p.groesse)
-        except (ServerFehler, urllib.error.URLError, zipfile.BadZipFile) as e:
+        except (ServerFehler, OSError, http.client.HTTPException, zipfile.BadZipFile) as e:
             p.entpackt, p.eintraege = p.groesse * 3, -1
             geschaetzt += 1
             log.debug(f"{p.kurz}: Groesse geschaetzt ({e})")
@@ -1385,7 +1406,7 @@ def plane(server: Server, ziel: Path, auswahl: Auswahl, force: bool = False, res
     return Plan(ziel, pakete, int(reserve_gb * GB), freier_platz(ziel), geschaetzt)
 
 
-def fuehre_aus(plan: Plan, server: Server, behalte_zip: bool = False, sevenzip: Path | None = None,
+def fuehre_aus(plan: Plan, server: Server, sevenzip: Path | None = None,
                rm: Rueckmeldung = KEINE_RUECKMELDUNG) -> Ergebnis:
     """Unveraenderte Pakete auf den neuen Stand setzen, dann die zu ladenden Pakete laden, pruefen, entpacken und
     gegen die alten tauschen. Ergebnis je Paket in paket.status. Ein Abbruch beendet den Lauf sauber
@@ -1411,7 +1432,7 @@ def fuehre_aus(plan: Plan, server: Server, behalte_zip: bool = False, sevenzip: 
         rm.paket(nr, len(laden), p)
         try:
             _pruefe_abbruch(rm)
-            if verarbeite(p, server, behalte_zip, sevenzip, plan.reserve, rm):
+            if verarbeite(p, server, sevenzip, plan.reserve, rm):
                 p.status = "geladen" if p.grund == "neu" else "aktualisiert"
                 erg.geladen += 1
             else:
@@ -1530,26 +1551,21 @@ def _schtasks(*argumente: str) -> subprocess.CompletedProcess:
         return subprocess.CompletedProcess([str(exe), *argumente], 1, "", str(e))
 
 
-def aufgabe_befehl(ziel: Path, starter: str | Path | None = None, python: str | Path | None = None,
+def aufgabe_befehl(ziel: Path, python: str | Path | None = None,
                    skript: str | Path | None = None) -> tuple[str, str, str]:
-    """(Programm, Argumente, Arbeitsordner) fuer die Aufgabe: ueber den Starter Geodaten_laden.cmd, wenn er
-    angegeben ist oder das Skript so gestartet wurde, sonst dieses Skript mit Python. In QGIS/ArcGIS Pro ist
-    sys.executable das GIS-Programm - dort den Starter oder das Python (python=...) angeben."""
-    starter = starter or os.environ.get("GEODATEN_START")
-    if starter and Path(starter).is_file():
-        return (os.environ.get("ComSpec", "cmd.exe"), f'/c "{_arg(starter)} --automatisch {_arg(ziel)}"',
-                str(Path(starter).parent))
+    """(Programm, Argumente, Arbeitsordner) fuer die Aufgabe: dieses Skript (bzw. skript) mit pythonw.exe. In QGIS
+    und ArcGIS Pro ist sys.executable das GIS-Programm - dort das Python angeben (python=...)."""
     exe = Path(python or sys.executable)
     pyw = exe.with_name("pythonw.exe")
     skript = Path(skript or __file__).resolve()
     return str(pyw if pyw.is_file() else exe), f"{_arg(skript)} --automatisch {_arg(ziel)}", str(skript.parent)
 
 
-def aufgabe_einrichten(ziel: Path, intervall: str, uhrzeit: str, starter: str | Path | None = None,
-                       python: str | Path | None = None, skript: str | Path | None = None) -> None:
+def aufgabe_einrichten(ziel: Path, intervall: str, uhrzeit: str, python: str | Path | None = None,
+                       skript: str | Path | None = None) -> None:
     if os.name != "nt":
         raise OSError("Die geplante Aufgabe gibt es nur unter Windows")
-    befehl, argumente, ordner = aufgabe_befehl(ziel, starter, python, skript)
+    befehl, argumente, ordner = aufgabe_befehl(ziel, python, skript)
     APPDIR.mkdir(parents=True, exist_ok=True)
     xml = APPDIR / "aufgabe.xml"
     xml.write_text(_aufgabe_xml(befehl, argumente, ordner, intervall, uhrzeit), encoding="utf-16")
@@ -1572,7 +1588,7 @@ def aufgabe_entfernen() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Einstellungen, Abfragen, Sperre
+# Einstellungen, Sperre
 # ---------------------------------------------------------------------------
 
 AUSWAHL = ("benutzer", "bereich", "format", "laender", "themen", "mit_gesamt", "mit_bund", "behalte_zip",
@@ -1614,86 +1630,6 @@ def bereiche_aus(werte: list[str] | None) -> list[str]:
     return erg
 
 
-def _eingabe(text: str) -> str:
-    try:
-        return input(text)
-    except EOFError:
-        raise RuntimeError("Keine Eingabe moeglich - mit Angaben auf der Kommandozeile oder --automatisch starten")
-
-
-def _frage(text: str, vorgabe: str | None = None, auswahl: dict | None = None) -> str:
-    while True:
-        hinweis = f" [{vorgabe}]" if vorgabe else ""
-        antwort = _eingabe(f"{text}{hinweis}: ").strip()
-        if not antwort and vorgabe:
-            return vorgabe
-        if auswahl:
-            if antwort in auswahl:
-                return auswahl[antwort]
-            if antwort.lower() in auswahl.values():
-                return antwort.lower()
-            print("  Bitte eine der Ziffern eingeben.")
-            continue
-        if antwort:
-            return antwort
-
-
-def _ja(text: str, vorgabe: bool) -> bool:
-    antwort = _eingabe(f"{text} [{'J/n' if vorgabe else 'j/N'}]: ").strip().lower()
-    return vorgabe if not antwort else antwort in ("j", "ja", "y", "yes")
-
-
-def zusammenfassung(args) -> str:
-    teile = [", ".join(BEREICHE[b][1] for b in bereiche_aus(args.bereich)) if args.bereich else "alles im Abo",
-             {"beide": "FGDB + GPKG"}.get(args.format, args.format.upper())]
-    if args.laender:
-        teile.append("Laender: " + " ".join(args.laender))
-    if args.themen:
-        teile.append("Themen: " + " ".join(args.themen))
-    return f"{args.benutzer} - " + " / ".join(teile)
-
-
-def auswahl_abfragen(args, server: Server) -> None:
-    """Bereiche (nur die im Abo enthaltenen), Format, Laender, Themen abfragen."""
-    zugang = {b: bereich_zugang(server, b) for b in BEREICHE}
-    im_abo = [b for b, z in zugang.items() if z]
-    if not im_abo:
-        raise ServerFehler("Ihr Zugang enthaelt keine Daten - bitte an die GIS-Akademie wenden")
-    print("Ihr Abo enthaelt: " + ", ".join(BEREICHE[b][1] for b in im_abo))
-    # "alle" wird als None gespeichert = alles, was das Login sieht; nach einem Wechsel ins Plus-Abo kommen die
-    # Zusatzdaten dann ohne neue Auswahl dazu
-    args.bereich = None
-    if len(im_abo) > 1:
-        nummern = {str(i): b for i, b in enumerate(im_abo, 1)}
-        print("Was soll geladen werden?  " + "   ".join(f"{n} = {BEREICHE[b][1]}" for n, b in nummern.items())
-              + "   (mehrere mit Leerzeichen)")
-        while True:
-            eingabe = _eingabe("Auswahl [alle]: ").strip()
-            gewaehlt = [nummern.get(x) for x in eingabe.split()]
-            if all(gewaehlt):
-                if gewaehlt and set(gewaehlt) != set(im_abo):
-                    args.bereich = list(dict.fromkeys(gewaehlt))
-                break
-            print("  Bitte die Ziffern eingeben, z.B. 1 2")
-    gewaehlt = args.bereich or im_abo
-    print("Welches Format?  1 = File-Geodatabase (ArcGIS)   2 = GeoPackage (QGIS)   3 = beides")
-    args.format = _frage("Auswahl", "3", {"1": "fgdb", "2": "gpkg", "3": "beide"})
-    if any(b in NACH_LAND for b in gewaehlt):
-        eingabe = _eingabe("ALKIS/ATKIS nur fuer bestimmte Bundeslaender? Kuerzel mit Leerzeichen (z.B. NW BY), "
-                           "leer = alle: ").strip()
-        args.laender = eingabe.split()
-    if "zusatz" in gewaehlt:
-        try:
-            themen = [e.name for e in server.liste(BEREICHE["zusatz"][0], "FGDB") if e.ist_ordner]
-            vorhanden = {e.name for e in server.liste(BEREICHE["zusatz"][0]) if e.ist_ordner}
-            themen += [o for o in SONDERABLAGEN["zusatz"] if o in vorhanden]
-            print("Themen der Zusatzdaten: " + ", ".join(themen))
-        except ServerFehler:
-            pass
-        eingabe = _eingabe("Nur bestimmte Themen? Namen oder Teile davon mit Leerzeichen, leer = alle: ").strip()
-        args.themen = eingabe.split()
-
-
 class Sperre:
     """Verhindert zwei gleichzeitige Laeufe auf denselben Zielordner (Aufgabe + Handstart)."""
 
@@ -1727,257 +1663,122 @@ class Sperre:
 # Hauptprogramm
 # ---------------------------------------------------------------------------
 
-def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("ziel", nargs="?", help="Zielordner (wird angelegt); ohne Angabe wird gefragt")
-    p.add_argument("--benutzer", help="Benutzername (sonst Abfrage oder Umgebungsvariable GEODATEN_BENUTZER)")
-    p.add_argument("--passwort", help="Passwort (besser: Abfrage, gespeichertes Passwort oder GEODATEN_PASSWORT)")
-    p.add_argument("--otp", help="2-Faktor-Code, falls fuer das Konto aktiv")
-    p.add_argument("--bereich", "--produkt", nargs="+", metavar="BEREICH",
-                   choices=("alkis", "atkis", "zusatz", "beide", "alle"),
-                   help="alkis, atkis, zusatz (mehrere moeglich) oder alle; Standard: alles im Abo")
-    p.add_argument("--format", choices=("fgdb", "gpkg", "beide"), help="File-Geodatabase, GeoPackage oder beide")
-    p.add_argument("--laender", nargs="+", metavar="LAND",
-                   help="ALKIS/ATKIS nur fuer diese Laender (Kuerzel NW BY ... oder ganzer Name, z.B. Sachsen-Anhalt)")
-    p.add_argument("--themen", nargs="+", metavar="THEMA", help="Zusatzdaten nur fuer diese Themen (Teil des Namens)")
-    p.add_argument("--alle-laender", action="store_true", help="gespeicherte Laender-/Themenauswahl aufheben")
-    p.add_argument("--mit-gesamt", action="store_true", default=None,
-                   help="auch die *_GESAMT_*-Zips (landesweit zusammengefuehrt)")
-    p.add_argument("--mit-bund", action="store_true", default=None, help="auch die bundesweiten Datensaetze (BRD)")
-    p.add_argument("--nur-pruefen", action="store_true", help="nur anzeigen, was zu tun ist, nichts laden")
-    p.add_argument("--behalte-zip", action="store_true", default=None, help="Zip nach dem Entpacken behalten")
-    p.add_argument("--force", action="store_true", help="alle Pakete neu laden, auch unveraenderte")
-    p.add_argument("--reserve", type=float, metavar="GB", help="Sicherheitsreserve auf dem Laufwerk (Standard 20)")
-    p.add_argument("--automatisch", action="store_true",
-                   help="ohne Rueckfragen mit den gespeicherten Einstellungen (fuer die geplante Aufgabe)")
-    p.add_argument("--aufgabe-einrichten", nargs="?", const="monatlich", metavar="INTERVALL",
-                   choices=("taeglich", "woechentlich", "monatlich"),
-                   help="geplante Aufgabe anlegen: taeglich, woechentlich oder monatlich (am 15., Standard)")
-    p.add_argument("--uhrzeit", default="02:00", help="Uhrzeit der Aufgabe (Standard 02:00)")
-    p.add_argument("--aufgabe-entfernen", action="store_true", help="geplante Aufgabe loeschen")
-    p.add_argument("--passwort-vergessen", action="store_true", help="gespeichertes Passwort loeschen")
-    p.add_argument("--demo", action="store_true",
-                   help=f"Demodaten (ALKIS/ATKIS Bremen) ohne Abo und ohne Anmeldung laden ({DEMO_URL})")
-    p.add_argument("--server", help=f"Serveradresse (Standard: {SERVER_URL})")
-    p.add_argument("--server-pfad", help=f"Ordner auf dem Server (Standard: {SERVER_PFAD})")
-    p.add_argument("--unsicher", action="store_true", help="TLS-Zertifikat nicht pruefen (nur im Notfall)")
-    p.add_argument("--7zip", dest="sevenzip", metavar="EXE", help="Pfad zu 7z.exe (Standard: automatisch)")
-    p.add_argument("--ohne-7zip", action="store_true", help="immer mit Python entpacken")
-    p.add_argument("--log-stufe", default="INFO", choices=("DEBUG", "INFO", "WARNING"))
-    p.add_argument("--version", action="version", version=VERSION)
-    return p
-
-
 def main(argv: list[str] | None = None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
-    args = parser().parse_args(argv)
+    """Einstieg der geplanten Aufgabe: geodatenabo_download.py --automatisch <Zielordner>. Alles andere laeuft
+    ueber das QGIS-Plugin bzw. das ArcGIS-Pro-Add-in."""
+    p = argparse.ArgumentParser(description="Download-Kern des Geodatenabos der GIS-Akademie. Bedient wird er ueber "
+                                            "das QGIS-Plugin oder das ArcGIS-Pro-Add-in.")
+    p.add_argument("ziel", nargs="?", help="Zielordner (ohne Angabe der zuletzt verwendete)")
+    p.add_argument("--automatisch", action="store_true",
+                   help="mit der im Zielordner gespeicherten Auswahl aktualisieren (geplante Aufgabe)")
+    p.add_argument("--version", action="version", version=VERSION)
+    args = p.parse_args(sys.argv[1:] if argv is None else argv)
     if sys.stdout is None:                                  # pythonw (geplante Aufgabe)
         sys.stdout = open(os.devnull, "w")
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
-    try:
-        return _main(args, argv)
-    except RuntimeError as e:
-        print(f"\nFEHLER: {e}")
-        _notprotokoll(args, e)
+    if not args.automatisch:
+        print("Dieses Skript ist der Download-Kern des Geodatenabos der GIS-Akademie. Bitte das QGIS-Plugin oder das "
+              "ArcGIS-Pro-Add-in verwenden (dort gibt es auch die automatische Aktualisierung).")
         return 2
+    try:
+        return automatik(args.ziel)
     except Exception as e:                                   # unter pythonw gaebe es sonst keinerlei Spur
-        if not args.automatisch:
-            raise
         log.exception("Unerwarteter Fehler")
-        _notprotokoll(args, e)
+        _notprotokoll(args.ziel, e)
         return 1
-    except KeyboardInterrupt:
-        print("\nAbgebrochen.")
-        return 130
 
 
-def _notprotokoll(args, fehler: BaseException) -> None:
+def _notprotokoll(ziel, fehler) -> None:
     """Geplante Aufgabe: Fehler zusaetzlich in APPDIR festhalten - das Protokoll im Zielordner gibt es nicht, wenn
     z. B. das Laufwerk fehlt."""
-    if not getattr(args, "automatisch", False):
-        return
     try:
         APPDIR.mkdir(parents=True, exist_ok=True)
+        text = f"{type(fehler).__name__}: {fehler}" if isinstance(fehler, BaseException) else str(fehler)
         with open(APPDIR / "aufgabe_fehler.log", "a", encoding="utf-8") as f:
-            f.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}  {args.ziel}  {type(fehler).__name__}: {fehler}\n")
+            f.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}  {ziel}  {text}\n")
     except OSError:
         pass
 
 
-def _main(args, argv: list[str]) -> int:
-    if args.aufgabe_entfernen:
-        print("Aufgabe entfernt." if aufgabe_entfernen() else "Keine Aufgabe gefunden.")
-        return 0
-    if args.uhrzeit and not re.fullmatch(r"\d{2}:\d{2}", args.uhrzeit):
-        print("--uhrzeit bitte als HH:MM angeben")
-        return 2
-    if args.demo and (args.aufgabe_einrichten or args.automatisch):
-        print("--demo ist fuer einen einmaligen Probelauf gedacht, nicht fuer die geplante Aufgabe")
-        return 2
-
-    dialog = not args.automatisch
-    if dialog:
-        print("")
-        print(f"Geodaten-Abo der GIS-Akademie - Download und Aktualisierung (Version {VERSION})")
-        print("=" * 72)
-    ziel_text = args.ziel or (letztes_ziel() if args.automatisch else None)
+def automatik(ziel_text: str | None) -> int:
+    """Ein Lauf der geplanten Aufgabe: Zielordner mit der dort gespeicherten Auswahl und dem gespeicherten Passwort
+    aktualisieren. Alles steht im Protokoll im Zielordner. Rueckgabe: 0 gut, 1 Pakete mit Fehler, 2 nicht moeglich
+    (Zugang, Server, Einstellungen), 3 Speicherplatz, 130 abgebrochen."""
+    ziel_text = ziel_text or letztes_ziel()
     if not ziel_text:
-        if not dialog:
-            print("Kein Zielordner angegeben")
-            return 2
-        ziel_text = _frage("Zielordner (wird angelegt)", letztes_ziel() or str(Path.home() / "Downloads" / "GEODATEN"))
+        _notprotokoll(None, "Kein Zielordner angegeben")
+        return 2
     ziel = Path(ziel_text).expanduser().resolve()
     ziel.mkdir(parents=True, exist_ok=True)
+    gesp = lies_json(ziel / EINSTELLUNGEN) or {}
+    werte = {k: gesp.get(k, VORGABEN.get(k)) for k in AUSWAHL}
+    protokoll_einrichten(ziel, "INFO")
 
-    # Auswahl: Kommandozeile > gespeicherte Einstellungen > Abfrage/Vorgabe
-    gespeichert = lies_json(ziel / EINSTELLUNGEN) or {}
-    if args.alle_laender:
-        gespeichert.pop("laender", None)
-        gespeichert.pop("themen", None)
-    auswahl_gegeben = any(getattr(args, k) is not None for k in ("bereich", "format", "laender", "themen"))
-    neu_fragen = dialog and not auswahl_gegeben
-    if neu_fragen and gespeichert.get("benutzer"):
-        tmp = argparse.Namespace(**{k: gespeichert.get(k, VORGABEN.get(k)) for k in AUSWAHL})
-        print(f"Gespeicherte Auswahl: {zusammenfassung(tmp)}")
-        neu_fragen = not _ja("Mit dieser Auswahl aktualisieren?", True)
-    for k in AUSWAHL:
-        if getattr(args, k) is None:
-            setattr(args, k, VORGABEN.get(k) if neu_fragen and k not in ("benutzer", "server", "server_pfad")
-                    else gespeichert.get(k, VORGABEN.get(k)))
-    rm = KonsolenRueckmeldung()
-    protokoll_einrichten(ziel, args.log_stufe, rm)
-    if args.automatisch and "--server" not in argv and args.server not in ERLAUBTE_SERVER:
-        log.error(f"Die Serveradresse in {ziel / EINSTELLUNGEN} ist nicht die des Geodatenabos ({args.server}) - "
-                  "es wird nichts gesendet. Bitte die automatische Aktualisierung neu einrichten.")
+    def nicht_moeglich(text: str) -> int:
+        log.error(text)
+        _notprotokoll(ziel, text)
         return 2
 
-    if args.demo:
-        # oeffentliche Demodaten: kein Benutzer, kein Passwort, nichts wird gespeichert
-        args.benutzer, passwort, gespeichertes_pw = "Demodaten", None, None
-        server = ManifestQuelle(DEMO_URL, verify=not args.unsicher)
-    else:
-        args.benutzer = args.benutzer or os.environ.get("GEODATEN_BENUTZER") or os.environ.get("SYNO_BENUTZER")
-        if neu_fragen and "--benutzer" not in argv:
-            args.benutzer = _frage("Benutzername", args.benutzer)
-        elif not args.benutzer:
-            if not dialog:
-                log.error("Kein Benutzer gespeichert - einmal von Hand starten")
-                return 2
-            args.benutzer = _eingabe("Benutzername: ").strip()
-        if args.passwort_vergessen:
-            print("Gespeichertes Passwort geloescht." if passwort_vergessen(args.benutzer)
-                  else "Kein Passwort gespeichert.")
-            return 0
-        gespeichertes_pw = passwort_laden(args.benutzer)
-        passwort = (args.passwort or os.environ.get("GEODATEN_PASSWORT") or os.environ.get("SYNO_PASSWORT")
-                    or gespeichertes_pw)
-        if not passwort:
-            if not dialog:
-                log.error(f"Kein gespeichertes Passwort fuer {args.benutzer} - einmal von Hand starten "
-                          "und die automatische Aktualisierung einrichten")
-                return 2
-            passwort = getpass.getpass(f"Passwort fuer {args.benutzer}: ")
-
-        server = Server(args.server, args.server_pfad, args.benutzer, passwort, args.otp, verify=not args.unsicher)
-        if not server.erreichbar():
-            log.error(f"Server nicht erreichbar: {args.server} - Internetverbindung pruefen")
-            return 2
     try:
+        log.info(f"Automatische Aktualisierung (Kern {VERSION}) - Ziel: {ziel}")
+        if not werte.get("benutzer"):
+            return nicht_moeglich("In diesem Zielordner ist keine Auswahl gespeichert - die automatische "
+                                  "Aktualisierung im QGIS-Plugin bzw. ArcGIS-Pro-Add-in neu einrichten")
+        if werte["server"] not in ERLAUBTE_SERVER:
+            return nicht_moeglich(f"Die Serveradresse in {ziel / EINSTELLUNGEN} ist nicht die des Geodatenabos "
+                                  f"({werte['server']}) - es wird nichts gesendet. Bitte die automatische "
+                                  "Aktualisierung neu einrichten.")
+        passwort = passwort_laden(werte["benutzer"])
+        if not passwort:
+            return nicht_moeglich(f"Kein gespeichertes Passwort fuer {werte['benutzer']} - die automatische "
+                                  "Aktualisierung im QGIS-Plugin bzw. ArcGIS-Pro-Add-in neu einrichten")
+        server = Server(werte["server"], werte["server_pfad"], werte["benutzer"], passwort)
+        if not server.erreichbar():
+            return nicht_moeglich(nicht_erreichbar_text(server))
         try:
             server.anmelden()
+            with Sperre(ziel):
+                return _automatik_lauf(server, ziel, werte)
         except ServerFehler as e:
-            # gespeichertes Passwort veraltet (Passwort wurde geaendert): im Dialog neu fragen und spaeter neu speichern
-            if not (e.code == 400 and dialog and passwort == gespeichertes_pw):
-                raise
-            log.warning("Das gespeicherte Passwort passt nicht mehr")
-            passwort = server.passwort = getpass.getpass(f"Neues Passwort fuer {args.benutzer}: ")
-            server.anmelden()
-            passwort_speichern(args.benutzer, passwort)
-            log.info("Neues Passwort verschluesselt gespeichert")
-            gespeichertes_pw = passwort
-        if neu_fragen:
-            auswahl_abfragen(args, server)
-        einrichten = args.aufgabe_einrichten
-        if dialog and not einrichten and neu_fragen and os.name == "nt" and not args.demo:
-            if _ja("Daten kuenftig automatisch aktualisieren (Windows-Aufgabe, monatlich am 15.)?", False):
-                einrichten = "monatlich"
-        if not args.nur_pruefen and not args.demo:
-            einstellungen_speichern(ziel, args)
-            merke_ziel(ziel)
-        if einrichten:
-            if passwort != gespeichertes_pw:
-                passwort_speichern(args.benutzer, passwort)
-                log.info("Passwort verschluesselt gespeichert (nur fuer Ihr Windows-Konto lesbar)")
-            einstellungen_speichern(ziel, args)
-            aufgabe_einrichten(ziel, einrichten, args.uhrzeit)
-        with Sperre(ziel):
-            return _lauf(args, server, ziel, rm)
-    except ServerFehler as e:
-        log.error(str(e))
-        return 2
-    except PlatzFehler as e:
-        log.error(str(e))
-        return 3
-    except (OSError, RuntimeError) as e:
-        log.error(str(e))
-        return 2
-    except (KeyboardInterrupt, Abgebrochen):
-        log.error("Abgebrochen - beim naechsten Start wird weitergemacht.")
-        return 130
+            return nicht_moeglich(str(e))
+        except PlatzFehler as e:
+            log.error(str(e))
+            return 3
+        except (OSError, RuntimeError) as e:
+            return nicht_moeglich(str(e))
+        except (KeyboardInterrupt, Abgebrochen):
+            log.error("Abgebrochen - beim naechsten Lauf wird weitergemacht.")
+            return 130
+        finally:
+            server.abmelden()
     finally:
-        server.abmelden()
+        protokoll_einrichten(None)
 
 
-def _lauf(args, server: Server, ziel: Path, rm: Rueckmeldung) -> int:
-    """Kommandozeile: Plan zeigen, Platz pruefen, ausfuehren, Zusammenfassung - ueber plane() und fuehre_aus()."""
-    auswahl = Auswahl(bereiche_aus(args.bereich), args.format, args.laender or [], args.themen or [],
-                      bool(args.mit_gesamt), bool(args.mit_bund))
-    sevenzip = None if args.ohne_7zip else finde_7zip(args.sevenzip)
-
-    log.info(f"Server: {args.server}   Ziel: {ziel}   Entpacken: {sevenzip or 'Python'}")
-    log.info(f"Auswahl: {zusammenfassung(args)}")
-    plan = plane(server, ziel, auswahl, args.force, args.reserve, rm)
+def _automatik_lauf(server: Server, ziel: Path, werte: dict) -> int:
+    auswahl = Auswahl(bereiche_aus(werte["bereich"]), werte["format"] or "beide", werte["laender"] or [],
+                      werte["themen"] or [], bool(werte["mit_gesamt"]), bool(werte["mit_bund"]))
+    log.info(f"Auswahl: {werte['benutzer']} - {auswahl_text(werte)}")
+    plan = plane(server, ziel, auswahl, reserve_gb=float(werte["reserve"] if werte["reserve"] is not None else 20.0))
     if not plan.pakete:
         log.error("Keine Daten gefunden - Auswahl pruefen (Bereich, Format, Laender, Themen).")
         return 2
-
-    log.info("")
-    log.info(f"{'Paket':72s} {'Zip':>9s}  Status")
     for p in plan.pakete:
         log.info(f"{p.kurz:72s} {gb(p.groesse):>9s}  {p.grund}")
-    log.info("")
     log.info(f"Zu laden: {len(plan.laden)} Paket(e), {gb(plan.zip_summe)} Download, {gb(plan.entpackt_summe)} "
              f"entpackt; {len(plan.unveraendert)} unveraendert")
-    if plan.laden:
-        log.info(f"Speicherbedarf auf {ziel.drive or ziel}: {gb(plan.bedarf)} (entpackte Daten "
-                 f"{gb(plan.entpackt_summe)} + groesste Zip als Zwischenspeicher {gb(plan.groesste)} + "
-                 f"Sicherheitsreserve {gb(plan.reserve)}) - frei: {gb(plan.frei)}")
     if not plan.platz_ok:
-        log.error(f"Speicherplatz reicht nicht - es fehlen {gb(plan.bedarf - plan.frei)}. "
-                  "Anderes Laufwerk waehlen oder weniger laden (--bereich, --format, --laender, --themen).")
+        log.error(f"Speicherplatz reicht nicht - noetig {gb(plan.bedarf)}, frei {gb(plan.frei)}.")
         return 3
-    if args.nur_pruefen:
-        log.info("Nur Pruefung - nichts geladen.")
-        return 0
-
-    erg = fuehre_aus(plan, server, bool(args.behalte_zip), sevenzip, rm)
-    log.info("")
-    log.info("=" * 78)
+    erg = fuehre_aus(plan, server, finde_7zip(None))
     for p in plan.pakete:
         log.info(f"{p.kurz:72s} {p.status or 'nicht bearbeitet'}")
     log.info(f"{erg.geladen} geladen/aktualisiert, {erg.unveraendert} unveraendert, {erg.fehler} Fehler, "
-             f"{dauer(erg.dauer)}  -  Daten liegen in: {ziel}")
+             f"{dauer(erg.dauer)}")
     if erg.wartend:
-        log.info(f"{erg.wartend} Paket(e) warten: Daten in ArcGIS/QGIS geoeffnet. Programme schliessen und erneut "
-                 "starten - es wird nichts neu geladen.")
+        log.info(f"{erg.wartend} Paket(e) warten: Daten in ArcGIS/QGIS geoeffnet - beim naechsten Lauf wird nur "
+                 "getauscht, nichts neu geladen.")
     if erg.abgebrochen:
-        log.info("Abgebrochen - beim naechsten Start wird weitergemacht.")
         return 130
-    if erg.fehler:
-        log.info("Bei Fehlern einfach erneut starten - fertige Teile werden uebersprungen.")
     return 1 if erg.fehler else 0
 
 
@@ -2162,7 +1963,7 @@ def hilfe(programm: str = "") -> list[tuple[str, str]]:
 
 def abo_auswahl_speichern(ziel: Path, benutzer: str, auswahl: Auswahl, passwort: str | None,
                           merken: bool) -> str | None:
-    """Nach einem erfolgreichen Abo-Lauf aus einer Oberflaeche: Auswahl wie die Kommandozeile im Ziel speichern (die
+    """Nach einem erfolgreichen Abo-Lauf aus einer Oberflaeche: Auswahl im Zielordner speichern (die
     geplante Aufgabe liest sie), Ziel merken, Passwort speichern oder vergessen. Rueckgabe: Hinweis fuer den Nutzer."""
     alt = lies_json(ziel / EINSTELLUNGEN) or {}
     werte = {k: alt.get(k, VORGABEN.get(k)) for k in AUSWAHL}

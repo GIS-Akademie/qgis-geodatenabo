@@ -15,7 +15,7 @@ from pathlib import Path
 from qgis.core import QgsApplication, QgsSettings
 from qgis.PyQt.QtCore import Qt, QTime, QUrl
 from qgis.PyQt.QtGui import QDesktopServices
-from qgis.PyQt.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
+from qgis.PyQt.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog,
                                  QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
                                  QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressBar,
                                  QPushButton, QSplitter, QStyle, QTableWidget, QTableWidgetItem, QTabWidget,
@@ -23,7 +23,7 @@ from qgis.PyQt.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QCo
 
 from . import geodatenabo_download as G
 from . import zugang
-from .aufgabe import GeodatenaboAufgabe
+from .aufgabe import AnmeldeAufgabe, GeodatenaboAufgabe
 
 SETTINGS = "geodatenabo/"
 HOMEPAGE = "https://www.gis-akademie.de/gis/geodatenabo.html"
@@ -127,6 +127,7 @@ class GeodatenaboDialog(QDialog):
         self.iface = iface
         self.server_abo = None
         self.aufgabe = None
+        self.anmeldung = None
         self.plan = None
         self.zeilen: dict[str, int] = {}
         self._paket_text = ""
@@ -561,7 +562,7 @@ class GeodatenaboDialog(QDialog):
 
     # ------------------------------------------------------------------ Zustand
     def _laeuft(self) -> bool:
-        return self.aufgabe is not None
+        return self.aufgabe is not None or self.anmeldung is not None
 
     def _zustand(self):
         laeuft = self._laeuft()
@@ -614,38 +615,37 @@ class GeodatenaboDialog(QDialog):
 
     # ------------------------------------------------------------------ Anmelden (Abo)
     def verbinden(self):
+        if self._laeuft():
+            return
         if not (self.benutzer.text().strip() and self.passwort.text()):
             QMessageBox.warning(self, "Geodatenabo", "Bitte Benutzer und Passwort eingeben.")
             return
-        if self.server_abo is not None:                # alte Sitzung nicht bis zum Zeitablauf offen lassen
-            try:
-                self.server_abo.abmelden()
-            except Exception:  # nosec B110 - Abmelden ist nur Höflichkeit
-                pass
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            server = G.Server(G.SERVER_URL, G.SERVER_PFAD, self.benutzer.text().strip(), self.passwort.text())
-            if not server.erreichbar():
-                raise G.ServerFehler(G.nicht_erreichbar_text(server))
-            server.anmelden()
-            zugaenge = {b: G.bereich_zugang(server, b) for b in G.BEREICHE}
-            themen = G.themen_auf_server(server) if zugaenge.get("zusatz") else []
-            formate = G.format_zugang(server, [b for b, z in zugaenge.items() if z])
-        except Exception as e:                         # auch Netzwerkfehler (Zeitüberschreitung, Abbruch, Proxy)
-            self.server_abo = None
-            self.lb_zugang.setText(f"Anmeldung fehlgeschlagen: {G.verbindungsfehler_text(e)}")
+        # Im Hintergrund: bei gesperrtem Port oder langsamem Netz bliebe QGIS sonst bis zur Zeitüberschreitung stehen
+        self.lb_zugang.setText("Anmeldung läuft …")
+        self.anmeldung = AnmeldeAufgabe(self.benutzer.text().strip(), self.passwort.text(), self.server_abo)
+        self.server_abo = None
+        self.anmeldung.fertig.connect(self._angemeldet)
+        QgsApplication.taskManager().addTask(self.anmeldung)
+        self._zustand()
+
+    def _angemeldet(self, anmeldung: AnmeldeAufgabe):
+        if anmeldung is not self.anmeldung:
+            return                                     # abgebrochen und inzwischen neu gestartet
+        self.anmeldung = None
+        if anmeldung.isCanceled() or anmeldung.server is None:
+            self.lb_zugang.setText("Anmeldung abgebrochen" if anmeldung.isCanceled()
+                                   else f"Anmeldung fehlgeschlagen: {anmeldung.fehler}")
             self._zustand()
             return
-        finally:
-            QApplication.restoreOverrideCursor()
+        server, zugaenge, themen = anmeldung.server, anmeldung.zugaenge, anmeldung.themen
         self.server_abo = server
-        self._formate_begrenzen(formate)
-        # A5: Die geplante Aufgabe hat eine eigene, mit DPAPI verschlüsselte Kopie des Passworts - nach einer
+        self._formate_begrenzen(anmeldung.formate)
+        # Die geplante Aufgabe hat eine eigene, mit DPAPI verschlüsselte Kopie des Passworts - nach einer
         # Passwortänderung mitziehen, sonst scheitert die Aufgabe bei jedem Lauf
         if os.name == "nt" and G.passwort_laden(server.benutzer) is not None:
             G.passwort_speichern(server.benutzer, server.passwort)
         if self.merken.isChecked():
-            if not zugang.speichern(self.benutzer.text().strip(), self.passwort.text()):
+            if not zugang.speichern(server.benutzer, server.passwort):
                 self._melde("WARNING", "Zugangsdaten konnten nicht in QGIS gespeichert werden")
         else:
             try:
@@ -734,6 +734,8 @@ class GeodatenaboDialog(QDialog):
         self._zustand()
 
     def abbrechen(self):
+        if self.anmeldung is not None:                 # das Ergebnis wird dann verworfen
+            self.anmeldung.cancel()
         if self.aufgabe is not None:
             self.lb_fortschritt.setText("Wird abgebrochen … (die bereits geladenen Teile bleiben erhalten)")
             self.aufgabe.cancel()
