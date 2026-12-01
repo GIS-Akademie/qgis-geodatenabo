@@ -55,7 +55,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from xml.sax.saxutils import escape
 
-VERSION = "2.5.1"
+VERSION = "2.5.2"
 SERVER_URL = "https://gisserver.gis-akademie.de:5011"
 SERVER_PFAD = "/extern"
 # Oeffentliche Demodaten (ALKIS/ATKIS Bremen) ohne Login, Port 443: manifest.json + Dateien in derselben Gliederung
@@ -1477,8 +1477,32 @@ def _arg(text) -> str:
     return '"' + s + "\\" * (len(s) - len(s.rstrip("\\"))) + '"'
 
 
-def aufgabe_befehl(ziel: Path, starter: str | Path | None = None,
-                   python: str | Path | None = None) -> tuple[str, str, str]:
+def kern_bereitstellen() -> Path:
+    """Dieses Skript an einem festen Ort (APPDIR) fuer die geplante Aufgabe: der Ordner eines QGIS-Plugins oder
+    Add-ins wechselt bzw. verschwindet bei Aktualisierungen. Eine neuere Kopie dort bleibt erhalten."""
+    quelle = Path(__file__).resolve()
+    ziel = APPDIR / "geodatenabo_download.py"
+    if quelle == ziel:
+        return ziel
+
+    def stand(datei: Path) -> tuple[int, ...]:
+        try:
+            m = re.search(r'^VERSION = "([0-9.]+)"', datei.read_text(encoding="utf-8"), re.M)
+            return tuple(int(x) for x in m.group(1).split(".")) if m else ()
+        except (OSError, ValueError):
+            return ()
+
+    APPDIR.mkdir(parents=True, exist_ok=True)
+    if stand(ziel) <= stand(quelle):
+        shutil.copyfile(quelle, ziel)
+    return ziel
+
+
+_OHNE_FENSTER = getattr(subprocess, "CREATE_NO_WINDOW", 0)     # kein Konsolenfenster aus QGIS/ArcGIS Pro heraus
+
+
+def aufgabe_befehl(ziel: Path, starter: str | Path | None = None, python: str | Path | None = None,
+                   skript: str | Path | None = None) -> tuple[str, str, str]:
     """(Programm, Argumente, Arbeitsordner) fuer die Aufgabe: ueber den Starter Geodaten_laden.cmd, wenn er
     angegeben ist oder das Skript so gestartet wurde, sonst dieses Skript mit Python. In QGIS/ArcGIS Pro ist
     sys.executable das GIS-Programm - dort den Starter oder das Python (python=...) angeben."""
@@ -1488,20 +1512,20 @@ def aufgabe_befehl(ziel: Path, starter: str | Path | None = None,
                 str(Path(starter).parent))
     exe = Path(python or sys.executable)
     pyw = exe.with_name("pythonw.exe")
-    skript = Path(__file__).resolve()
+    skript = Path(skript or __file__).resolve()
     return str(pyw if pyw.is_file() else exe), f"{_arg(skript)} --automatisch {_arg(ziel)}", str(skript.parent)
 
 
 def aufgabe_einrichten(ziel: Path, intervall: str, uhrzeit: str, starter: str | Path | None = None,
-                       python: str | Path | None = None) -> None:
+                       python: str | Path | None = None, skript: str | Path | None = None) -> None:
     if os.name != "nt":
         raise OSError("Die geplante Aufgabe gibt es nur unter Windows")
-    befehl, argumente, ordner = aufgabe_befehl(ziel, starter, python)
+    befehl, argumente, ordner = aufgabe_befehl(ziel, starter, python, skript)
     APPDIR.mkdir(parents=True, exist_ok=True)
     xml = APPDIR / "aufgabe.xml"
     xml.write_text(_aufgabe_xml(befehl, argumente, ordner, intervall, uhrzeit), encoding="utf-16")
     p = subprocess.run(["schtasks", "/Create", "/TN", AUFGABE, "/XML", str(xml), "/F"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, creationflags=_OHNE_FENSTER)
     if p.returncode != 0:
         raise OSError(f"Aufgabe konnte nicht angelegt werden: {(p.stderr or p.stdout).strip()}")
     log.info(f"Geplante Aufgabe '{AUFGABE}' angelegt: {intervall} um {uhrzeit} Uhr "
@@ -1509,7 +1533,8 @@ def aufgabe_einrichten(ziel: Path, intervall: str, uhrzeit: str, starter: str | 
 
 
 def aufgabe_entfernen() -> bool:
-    p = subprocess.run(["schtasks", "/Delete", "/TN", AUFGABE, "/F"], capture_output=True, text=True)
+    p = subprocess.run(["schtasks", "/Delete", "/TN", AUFGABE, "/F"], capture_output=True, text=True,
+                       creationflags=_OHNE_FENSTER)
     return p.returncode == 0
 
 
@@ -1914,7 +1939,8 @@ def _lauf(args, server: Server, ziel: Path, rm: Rueckmeldung) -> int:
 def aufgabe_vorhanden() -> bool:
     if os.name != "nt":
         return False
-    p = subprocess.run(["schtasks", "/Query", "/TN", AUFGABE], capture_output=True, text=True)
+    p = subprocess.run(["schtasks", "/Query", "/TN", AUFGABE], capture_output=True, text=True,
+                       creationflags=_OHNE_FENSTER)
     return p.returncode == 0
 
 

@@ -9,7 +9,7 @@ about=Downloads the German cadastral (ALKIS) and topographic (ATKIS) data of all
 
  Deutsch: Das Plugin lädt die ALKIS- und ATKIS-Daten aller Bundesländer sowie die Zusatzdaten des Geodatenabos der GIS-Akademie als GeoPackage (oder File-Geodatabase), entpackt sie und legt sie mit fertiger Symbolisierung (.qlr für QGIS, .lyrx für ArcGIS Pro) im Zielordner ab. Bei späteren Läufen werden nur geänderte Daten geladen (Vergleich über Größe und MD5-Prüfsumme); abgebrochene Downloads werden fortgesetzt.
  Voraussetzungen und Einschränkungen: Für die vollständigen Daten ist ein kostenpflichtiges Benutzerkonto des Geodatenabos der GIS-Akademie nötig. Ohne Konto lädt das Plugin öffentliche Demodaten für Bremen (ALKIS und ATKIS). Die Daten kommen von Servern der GIS-Akademie (gisserver.gis-akademie.de, download.gis-akademie.de). Es werden keine weiteren Programme benötigt. Lizenzen der Daten: Es gelten die Lizenzhinweise der Bundesländer und Datenquellen, die mit jedem Paket ausgeliefert werden.
-version=0.3.2
+version=0.4.0
 author=GIS-Akademie
 email=wieschmann@gis-akademie.de
 homepage=https://github.com/GIS-Akademie/qgis-geodatenabo
@@ -21,6 +21,7 @@ icon=icon.png
 experimental=True
 deprecated=False
 changelog=
+ 0.4.0 - Scheduled update: a Windows task keeps the target folder up to date (daily, weekly or monthly on the 15th), also when QGIS is closed; no administrator rights needed. / Automatische Aktualisierung: eine Windows-Aufgabe hält den Zielordner aktuell (täglich, wöchentlich oder monatlich am 15.), auch wenn QGIS geschlossen ist; ohne Administratorrechte.
  0.3.2 - Updated download core 2.5.1: clear message when a format is not part of your access; scheduled update of the command-line tool now defaults to monthly on the 15th. / Download-Kern 2.5.1: klare Meldung, wenn ein Format nicht im Zugang enthalten ist; die geplante Aktualisierung der Kommandozeile läuft standardmäßig monatlich am 15.
  0.3.1 - Menu entry under Plugins / Menüeintrag unter Erweiterungen; "Select all" for federal states and themes, nothing ticked now means nothing; English description, PNG icon, zip paths with "/" / „Alle auswählen“ für Bundesländer und Themen, nichts angehakt heißt jetzt nichts; englische Beschreibung, PNG-Symbol, Zip-Pfade mit "/".
  0.3.0 - ALKIS/ATKIS direkt im Landesordner (ohne zusätzlichen Paketordner, vorhandene Daten werden verschoben); Knöpfe „Auf neue Daten prüfen“ und „Neue Daten herunterladen“; Texte vereinfacht.

@@ -5,16 +5,18 @@ Alles Netzwerk und Dateien läuft im Kern (geodatenabo_download.py, auch als Kom
 Oberfläche. Lange Arbeiten laufen als GeodatenaboAufgabe im Hintergrund.
 """
 
+import os
+import sys
 from pathlib import Path
 
 from qgis.core import QgsApplication, QgsSettings
-from qgis.PyQt.QtCore import Qt, QUrl
+from qgis.PyQt.QtCore import Qt, QTime, QUrl
 from qgis.PyQt.QtGui import QDesktopServices
 from qgis.PyQt.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
                                  QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
                                  QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressBar,
                                  QPushButton, QSplitter, QStyle, QTableWidget, QTableWidgetItem, QTabWidget,
-                                 QVBoxLayout, QWidget)
+                                 QTimeEdit, QVBoxLayout, QWidget)
 
 from . import geodatenabo_download as G
 from . import zugang
@@ -30,6 +32,8 @@ LAENDER_NAMEN = {"BW": "Baden-Württemberg", "BY": "Bayern", "BE": "Berlin", "BB
                  "HH": "Hamburg", "HE": "Hessen", "MV": "Mecklenburg-Vorpommern", "NI": "Niedersachsen",
                  "NW": "Nordrhein-Westfalen", "RP": "Rheinland-Pfalz", "SL": "Saarland", "SN": "Sachsen",
                  "ST": "Sachsen-Anhalt", "SH": "Schleswig-Holstein", "TH": "Thüringen"}
+INTERVALLE = [("täglich", "taeglich"), ("wöchentlich (montags)", "woechentlich"),
+              ("monatlich (am 15.)", "monatlich")]
 SCHRITTE = {"pruefe": "Prüfe", "lade": "Lade", "entpacke": "Entpacke"}
 GEPRUEFT = Qt.CheckState.Checked
 OFFEN = Qt.CheckState.Unchecked
@@ -94,6 +98,15 @@ def _auswahl_wiederherstellen(liste: QListWidget, werte: list[str]) -> None:
 def _auswahl_merken(liste: QListWidget) -> list[str]:
     angehakt = _angehakt(liste)
     return [ALLE] if liste.count() and len(angehakt) == liste.count() else angehakt
+
+
+def _qgis_python() -> Path | None:
+    """python.exe von QGIS für die geplante Aufgabe (sys.executable ist in QGIS das Programm qgis-bin.exe)."""
+    for ordner in (sys.exec_prefix, sys.base_exec_prefix, str(Path(sys.executable).parent)):
+        exe = Path(ordner) / "python.exe"
+        if exe.is_file():
+            return exe
+    return None
 
 
 def _formatwahl() -> QComboBox:
@@ -308,6 +321,7 @@ class GeodatenaboDialog(QDialog):
             knopf.clicked.connect(lambda _=False, li=liste: self._alle_umschalten(li))
             liste.itemChanged.connect(lambda _=None, li=liste, bt=knopf: self._alle_knopf(li, bt))
         lay.addWidget(box)
+        lay.addWidget(self._box_automatik())
         # Wer ein Thema bzw. Land anhakt, will diesen Bereich: Bereich automatisch mit anhaken (sonst würde die
         # Auswahl stillschweigend ignoriert)
         self.themen.itemChanged.connect(lambda item: self._bereich_mitnehmen(item, ["zusatz"]))
@@ -315,6 +329,87 @@ class GeodatenaboDialog(QDialog):
         self.bt_verbinden.clicked.connect(self.verbinden)
         self.passwort.returnPressed.connect(self.verbinden)
         return seite
+
+    def _box_automatik(self) -> QGroupBox:
+        """Geplante Windows-Aufgabe: aktualisiert den Zielordner auch, wenn QGIS geschlossen ist."""
+        box = QGroupBox("Automatische Aktualisierung")
+        lay = QVBoxLayout(box)
+        zeile = QHBoxLayout()
+        self.intervall = QComboBox()
+        for text, wert in INTERVALLE:
+            self.intervall.addItem(text, wert)
+        self.intervall.setCurrentIndex(self.intervall.findData("monatlich"))
+        self.uhrzeit = QTimeEdit(QTime(7, 0))
+        self.uhrzeit.setDisplayFormat("HH:mm")
+        self.bt_auto_ein = QPushButton("Einrichten")
+        self.bt_auto_aus = QPushButton("Entfernen")
+        self.bt_auto_ein.setToolTip(
+            "Legt eine Windows-Aufgabe an, die den Zielordner regelmäßig mit der jetzt angehakten Auswahl "
+            "aktualisiert – auch wenn QGIS geschlossen ist. Administratorrechte sind nicht nötig. Dafür wird das "
+            "Passwort verschlüsselt gespeichert (nur für Ihr Windows-Konto lesbar).")
+        zeile.addWidget(self.intervall)
+        zeile.addWidget(QLabel("um"))
+        zeile.addWidget(self.uhrzeit)
+        zeile.addWidget(QLabel("Uhr"))
+        zeile.addWidget(self.bt_auto_ein)
+        zeile.addWidget(self.bt_auto_aus)
+        zeile.addStretch()
+        lay.addLayout(zeile)
+        self.lb_auto = QLabel("")
+        self.lb_auto.setWordWrap(True)
+        lay.addWidget(self.lb_auto)
+        self.bt_auto_ein.clicked.connect(self.automatik_einrichten)
+        self.bt_auto_aus.clicked.connect(self.automatik_entfernen)
+        box.setVisible(os.name == "nt")                # die Aufgabenplanung gibt es nur unter Windows
+        return box
+
+    def _automatik_anzeigen(self, text: str | None = None):
+        if os.name != "nt":
+            return
+        vorhanden = G.aufgabe_vorhanden()
+        self.bt_auto_aus.setEnabled(vorhanden)
+        self.lb_auto.setText(text or ("Eingerichtet – läuft auch, wenn QGIS geschlossen ist (nur wenn Sie an Windows "
+                                      "angemeldet sind; verpasste Termine werden nachgeholt)." if vorhanden
+                                      else "Nicht eingerichtet. Zuerst anmelden und die Auswahl anhaken."))
+
+    def automatik_einrichten(self):
+        if self.server_abo is None:
+            QMessageBox.warning(self, "Geodatenabo", "Bitte zuerst anmelden.")
+            return
+        server, auswahl = self._server_und_auswahl()
+        ziel = self.ziel.text().strip()
+        if auswahl is None:
+            return
+        if not ziel:
+            QMessageBox.warning(self, "Geodatenabo", "Bitte einen Zielordner wählen.")
+            return
+        python = _qgis_python()
+        if python is None:
+            QMessageBox.warning(self, "Geodatenabo", "Das Python von QGIS wurde nicht gefunden.")
+            return
+        intervall, uhrzeit = self.intervall.currentData(), self.uhrzeit.time().toString("HH:mm")
+        try:
+            ordner = Path(ziel)
+            ordner.mkdir(parents=True, exist_ok=True)
+            G.abo_auswahl_speichern(ordner, server.benutzer, auswahl, server.passwort, True)
+            G.aufgabe_einrichten(ordner, intervall, uhrzeit, python=python, skript=G.kern_bereitstellen())
+        except (OSError, G.ServerFehler) as e:
+            self._melde("ERROR", f"Automatische Aktualisierung nicht eingerichtet: {e}")
+            self._automatik_anzeigen()
+            QMessageBox.warning(self, "Geodatenabo", f"Die Aufgabe konnte nicht angelegt werden: {e}")
+            return
+        self._einstellungen_speichern()
+        text = (f"Eingerichtet: {self.intervall.currentText()} um {uhrzeit} Uhr für {ziel} – läuft auch, wenn QGIS "
+                "geschlossen ist (nur wenn Sie an Windows angemeldet sind; verpasste Termine werden nachgeholt).")
+        self._automatik_anzeigen(text)
+        self._melde("INFO", "Automatische Aktualisierung: " + text + " Das Passwort wurde dafür verschlüsselt "
+                            "gespeichert (nur für Ihr Windows-Konto lesbar).")
+
+    def automatik_entfernen(self):
+        entfernt = G.aufgabe_entfernen()
+        self._automatik_anzeigen()
+        self._melde("INFO", "Automatische Aktualisierung entfernt." if entfernt
+                    else "Es war keine automatische Aktualisierung eingerichtet.")
 
     @staticmethod
     def _alle_angehakt(liste: QListWidget) -> bool:
@@ -351,6 +446,10 @@ class GeodatenaboDialog(QDialog):
         _auswahl_wiederherstellen(self.laender, _auswahl_lesen(s, "laender"))
         self._stellt_wieder_her = False
         self.benutzer.setText(s.value(SETTINGS + "benutzer", ""))
+        self.intervall.setCurrentIndex(max(self.intervall.findData(s.value(SETTINGS + "intervall", "monatlich")), 0))
+        zeit = QTime.fromString(str(s.value(SETTINGS + "uhrzeit", "07:00")), "HH:mm")
+        self.uhrzeit.setTime(zeit if zeit.isValid() else QTime(7, 0))
+        self._automatik_anzeigen()
         self._zugang_geladen = False
         reiter = ABO if s.value(SETTINGS + "modus", "demo") == "abo" else DEMO
         self.reiter.setCurrentIndex(reiter)
@@ -383,6 +482,8 @@ class GeodatenaboDialog(QDialog):
         s.setValue(SETTINGS + "format_demo", self.format_demo.currentData())
         s.setValue(SETTINGS + "format_abo", self.format_abo.currentData())
         s.setValue(SETTINGS + "benutzer", self.benutzer.text().strip())
+        s.setValue(SETTINGS + "intervall", self.intervall.currentData())
+        s.setValue(SETTINGS + "uhrzeit", self.uhrzeit.time().toString("HH:mm"))
         s.setValue(SETTINGS + "laender_v2", _auswahl_merken(self.laender))
         if self.themen.count():                        # Themen gibt es erst nach der Anmeldung
             s.setValue(SETTINGS + "themen_v2", _auswahl_merken(self.themen))
@@ -400,6 +501,7 @@ class GeodatenaboDialog(QDialog):
         self.ziel.setEnabled(not laeuft)
         for w in (self.bt_pruefen, self.bt_laden):
             w.setEnabled(bereit and not laeuft)
+        self.bt_auto_ein.setEnabled(self.server_abo is not None and not laeuft)
         self.bt_abbrechen.setEnabled(laeuft)
 
     def _reiter_gewechselt(self, neu: int):
