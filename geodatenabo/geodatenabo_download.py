@@ -55,7 +55,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from xml.sax.saxutils import escape
 
-VERSION = "2.5.2"
+VERSION = "2.6.0"
 SERVER_URL = "https://gisserver.gis-akademie.de:5011"
 SERVER_PFAD = "/extern"
 # Oeffentliche Demodaten (ALKIS/ATKIS Bremen) ohne Login, Port 443: manifest.json + Dateien in derselben Gliederung
@@ -1525,7 +1525,7 @@ def aufgabe_einrichten(ziel: Path, intervall: str, uhrzeit: str, starter: str | 
     xml = APPDIR / "aufgabe.xml"
     xml.write_text(_aufgabe_xml(befehl, argumente, ordner, intervall, uhrzeit), encoding="utf-16")
     p = subprocess.run(["schtasks", "/Create", "/TN", AUFGABE, "/XML", str(xml), "/F"],
-                       capture_output=True, text=True, creationflags=_OHNE_FENSTER)
+                       capture_output=True, text=True, errors="replace", creationflags=_OHNE_FENSTER)
     if p.returncode != 0:
         raise OSError(f"Aufgabe konnte nicht angelegt werden: {(p.stderr or p.stdout).strip()}")
     log.info(f"Geplante Aufgabe '{AUFGABE}' angelegt: {intervall} um {uhrzeit} Uhr "
@@ -1533,7 +1533,7 @@ def aufgabe_einrichten(ziel: Path, intervall: str, uhrzeit: str, starter: str | 
 
 
 def aufgabe_entfernen() -> bool:
-    p = subprocess.run(["schtasks", "/Delete", "/TN", AUFGABE, "/F"], capture_output=True, text=True,
+    p = subprocess.run(["schtasks", "/Delete", "/TN", AUFGABE, "/F"], capture_output=True, text=True, errors="replace",
                        creationflags=_OHNE_FENSTER)
     return p.returncode == 0
 
@@ -1939,9 +1939,134 @@ def _lauf(args, server: Server, ziel: Path, rm: Rueckmeldung) -> int:
 def aufgabe_vorhanden() -> bool:
     if os.name != "nt":
         return False
-    p = subprocess.run(["schtasks", "/Query", "/TN", AUFGABE], capture_output=True, text=True,
+    p = subprocess.run(["schtasks", "/Query", "/TN", AUFGABE], capture_output=True, text=True, errors="replace",
                        creationflags=_OHNE_FENSTER)
     return p.returncode == 0
+
+
+INTERVALL_TEXT = {"taeglich": "täglich", "woechentlich": "wöchentlich (montags)", "monatlich": "monatlich (am 15.)"}
+FORMAT_TEXT = {"gpkg": "GeoPackage", "fgdb": "File-Geodatabase", "beide": "GeoPackage und File-Geodatabase"}
+
+
+def auswahl_text(gesp: dict) -> str:
+    """Gespeicherte Auswahl eines Zielordners in einer Zeile, z. B. fuer die Anzeige der geplanten Aufgabe."""
+    bereiche = [b for b in (gesp.get("bereich") or list(BEREICHE)) if b in BEREICHE]
+    teile = [", ".join(BEREICHE[b][1] for b in bereiche), FORMAT_TEXT.get(gesp.get("format") or "beide", "")]
+    if any(b in NACH_LAND for b in bereiche):
+        teile.append(", ".join(gesp.get("laender") or []) or "alle Bundesländer")
+    if "zusatz" in bereiche:
+        themen = gesp.get("themen") or []
+        teile.append("alle Themen" if not themen else ", ".join(t.replace("_", " ") for t in themen)
+                     if len(themen) <= 3 else f"{len(themen)} Themen")
+    if gesp.get("mit_gesamt"):
+        teile.append("mit GESAMT-Paketen")
+    if gesp.get("mit_bund"):
+        teile.append("mit Bundesdaten")
+    return " · ".join(t for t in teile if t)
+
+
+def aufgabe_stand() -> dict | None:
+    """Was die eingerichtete Aufgabe tut: Intervall, Uhrzeit und Zielordner (aus der zuletzt angelegten
+    aufgabe.xml) und die Auswahl, die im Zielordner gespeichert ist. None, wenn es keine Aufgabe gibt."""
+    if not aufgabe_vorhanden():
+        return None
+    stand: dict = {"intervall": None, "uhrzeit": None, "ziel": None, "auswahl": None}
+    try:
+        from xml.sax.saxutils import unescape
+        xml = unescape((APPDIR / "aufgabe.xml").read_text(encoding="utf-16"))
+        for marke, intervall in (("ScheduleByDay", "taeglich"), ("ScheduleByWeek", "woechentlich"),
+                                 ("ScheduleByMonth", "monatlich")):
+            if f"<{marke}>" in xml:
+                stand["intervall"] = intervall
+        m = re.search(r"<StartBoundary>[^<]*T(\d\d:\d\d)", xml)
+        stand["uhrzeit"] = m.group(1) if m else None
+        m = re.search(r'--automatisch "([^"]+)"', xml)
+        if m:
+            text = m.group(1)
+            if text.endswith(chr(92) * 2):             # _arg verdoppelt einen Backslash am Ende (D:\\)
+                text = text[:-1]
+            ziel = Path(text)
+            stand["ziel"] = str(ziel)
+            gesp = lies_json(ziel / EINSTELLUNGEN)
+            stand["auswahl"] = auswahl_text(gesp) if gesp else None
+    except (OSError, UnicodeError):
+        pass
+    teile = []
+    if stand["intervall"] and stand["uhrzeit"]:
+        teile.append(f"{INTERVALL_TEXT[stand['intervall']]} um {stand['uhrzeit']} Uhr")
+    if stand["ziel"]:
+        teile.append(f"für {stand['ziel']}")
+    stand["text"] = "Eingerichtet" + (": " + " ".join(teile) if teile else "") + "." \
+        + (f" Auswahl: {stand['auswahl']}." if stand["auswahl"] else "")
+    return stand
+
+
+def hilfe(programm: str = "") -> list[tuple[str, str]]:
+    """Hilfetext der Oberflaechen als (Ueberschrift, Text); programm = "qgis" oder "pro"."""
+    qgis = programm == "qgis"
+    name = "QGIS" if qgis else "ArcGIS Pro"
+    laden_in_karte = f"die {'.qlr' if qgis else '.lyrx'}-Datei eines Pakets in die Karte ziehen"
+    passwort = ("„Zugangsdaten in QGIS speichern“ legt Benutzer und Passwort verschlüsselt in der "
+                "Authentifizierungs-Datenbank von QGIS ab (QGIS fragt dafür nach seinem Hauptpasswort)."
+                if qgis else
+                "„Passwort speichern“ legt das Passwort verschlüsselt ab; es ist nur für Ihr Windows-Konto lesbar.")
+    auswahl_aufgabe = ("Die Aufgabe arbeitet mit der Auswahl, die beim Klick auf „Einrichten“ angehakt ist. Nach "
+                       "einer Änderung der Auswahl bitte erneut „Einrichten“ klicken."
+                       if qgis else
+                       "Die Aufgabe arbeitet mit der Auswahl, die zuletzt in diesen Zielordner heruntergeladen "
+                       "wurde. Voraussetzung: einmal mit gespeichertem Passwort herunterladen.")
+    return [
+        ("Wozu dient das Werkzeug?",
+         "Es lädt die Daten des Geodatenabos der GIS-Akademie (ALKIS, ATKIS und Zusatzdaten) in einen Ordner Ihrer "
+         "Wahl und hält sie aktuell. Geladen wird nur, was neu ist oder sich geändert hat. Es muss nichts "
+         "installiert werden und es sind keine Administratorrechte nötig."),
+        ("Demodaten",
+         "Zum Ausprobieren ohne Konto: ALKIS und ATKIS für Bremen. Bereich und Format anhaken, Zielordner wählen "
+         "und „Neue Daten herunterladen“ klicken. Die Demodaten werden jeden Monat aktualisiert."),
+        ("Geodaten-Abo: anmelden",
+         "Benutzer und Passwort Ihres Geodatenabos eingeben und „Anmelden“ klicken. Danach zeigt das Fenster, "
+         "welche Bereiche und Formate Ihr Abo enthält – nur diese lassen sich auswählen.\n" + passwort),
+        ("Auswahl",
+         "• Bereiche: ALKIS, ATKIS, Zusatzdaten\n"
+         "• Format: GeoPackage (für QGIS), File-Geodatabase (für ArcGIS Pro) oder beides\n"
+         "• Bundesländer für ALKIS und ATKIS, Themen für die Zusatzdaten\n"
+         "Geladen wird nur, was angehakt ist. „Alle auswählen“ hakt die ganze Liste an; dann kommen auch Themen "
+         "mit, die später neu hinzukommen."),
+        ("Prüfen und herunterladen",
+         "• „Auf neue Daten prüfen“ vergleicht den Server mit dem Zielordner und zeigt, was zu laden wäre. Es "
+         "wird nichts geladen.\n"
+         "• „Neue Daten herunterladen“ lädt alle neuen und geänderten Pakete und entpackt sie. Vorher prüfen ist "
+         "nicht nötig.\n"
+         "• „Abbrechen“ hält an. Beim nächsten Herunterladen geht es an derselben Stelle weiter."),
+        ("Wo liegen die Daten?",
+         "Im Zielordner, nach Bereich, Format und Land bzw. Thema geordnet, zum Beispiel "
+         "ALKIS_DATEN\\GPKG\\Bremen oder ZUSATZDATEN\\GPKG\\Energie\\<Paket>. Jedes Paket bringt eine fertige "
+         f"Symbolisierung mit. Zum Anzeigen in {name} {laden_in_karte}. Die Daten werden nicht automatisch in die "
+         "Karte geladen."),
+        ("Automatische Aktualisierung",
+         "„Einrichten“ legt eine Aufgabe in der Windows-Aufgabenplanung an, die den Zielordner täglich, "
+         "wöchentlich (montags) oder monatlich (am 15.) aktualisiert. Empfohlen ist monatlich am 15., dann sind "
+         "alle Aktualisierungen des Monats auf dem Server.\n"
+         f"• Die Aufgabe läuft auch, wenn {name} geschlossen ist, und braucht keine Administratorrechte.\n"
+         "• Sie läuft nur, wenn Sie an Windows angemeldet sind (ein gesperrter Bildschirm genügt). Verpasste "
+         "Termine werden nachgeholt.\n"
+         f"• {auswahl_aufgabe}\n"
+         "• Das Passwort wird dafür verschlüsselt gespeichert und ist nur für Ihr Windows-Konto lesbar.\n"
+         "• Unter den Knöpfen steht, wann die Aufgabe läuft, für welchen Ordner und mit welcher Auswahl. "
+         "„Entfernen“ löscht die Aufgabe; die Daten bleiben erhalten.\n"
+         "Was die Aufgabe getan hat, steht in der Datei geodatenabo_download.log im Zielordner."),
+        ("Wenn etwas nicht klappt",
+         "• Server nicht erreichbar: Internetverbindung prüfen. In Firmennetzen kann der Port 5011 gesperrt sein – "
+         "bitte Ihre IT um Freigabe von gisserver.gis-akademie.de, Port 5011.\n"
+         "• Anmeldung fehlgeschlagen: Benutzer und Passwort prüfen (Groß- und Kleinschreibung).\n"
+         f"• Pakete „warten“: Die alten Daten sind noch in {name} geöffnet. Layer entfernen bzw. Projekt "
+         "schließen und erneut herunterladen – es wird nichts doppelt geladen.\n"
+         "• Speicherplatz reicht nicht: anderen Zielordner wählen oder weniger auswählen.\n"
+         "• Ein Format ist nicht wählbar: Es ist in Ihrem Zugang nicht enthalten."),
+        ("Kontakt",
+         "GIS-Akademie – https://www.gis-akademie.de/gis/geodatenabo.html\n"
+         f"Version des Download-Kerns: {VERSION}"),
+    ]
 
 
 def abo_auswahl_speichern(ziel: Path, benutzer: str, auswahl: Auswahl, passwort: str | None,
@@ -2007,7 +2132,9 @@ def _schnittstelle_auftrag(auftrag: dict, aus, rm: _SchnittstellenRueckmeldung) 
         gesp = (lies_json(Path(ziel) / EINSTELLUNGEN) or {}) if ziel else {}
         return {"ok": True, "version": VERSION, "ziel": ziel, "auswahl": gesp,
                 "passwort_gespeichert": bool(gesp.get("benutzer") and passwort_laden(gesp["benutzer"])),
-                "aufgabe": aufgabe_vorhanden()}
+                "aufgabe": aufgabe_vorhanden(), "aufgabe_text": (aufgabe_stand() or {}).get("text")}
+    if aktion == "hilfe":
+        return {"ok": True, "abschnitte": [{"titel": t, "text": x} for t, x in hilfe(auftrag.get("programm", ""))]}
     if aktion == "passwort_vergessen":
         return {"ok": True, "geloescht": bool(benutzer and passwort_vergessen(benutzer))}
     if aktion == "aufgabe_entfernen":
@@ -2023,7 +2150,7 @@ def _schnittstelle_auftrag(auftrag: dict, aus, rm: _SchnittstellenRueckmeldung) 
                                            "herunterladen."}
         aufgabe_einrichten(ziel, auftrag.get("intervall", "monatlich"), auftrag.get("uhrzeit", "07:00"))
         merke_ziel(ziel)
-        return {"ok": True}
+        return {"ok": True, "aufgabe_text": (aufgabe_stand() or {}).get("text")}
 
     # Ab hier mit Server: anmelden, pruefen, laden
     if auftrag.get("quelle") == "demo":

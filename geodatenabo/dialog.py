@@ -5,6 +5,7 @@ Alles Netzwerk und Dateien läuft im Kern (geodatenabo_download.py, auch als Kom
 Oberfläche. Lange Arbeiten laufen als GeodatenaboAufgabe im Hintergrund.
 """
 
+import html
 import os
 import sys
 from pathlib import Path
@@ -16,7 +17,7 @@ from qgis.PyQt.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QCo
                                  QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
                                  QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressBar,
                                  QPushButton, QSplitter, QStyle, QTableWidget, QTableWidgetItem, QTabWidget,
-                                 QTimeEdit, QVBoxLayout, QWidget)
+                                 QTextBrowser, QTimeEdit, QVBoxLayout, QWidget)
 
 from . import geodatenabo_download as G
 from . import zugang
@@ -193,6 +194,11 @@ class GeodatenaboDialog(QDialog):
         zeile.addWidget(self.bt_laden)
         zeile.addStretch()
         zeile.addWidget(self.bt_abbrechen)
+        self.bt_hilfe = QPushButton("Hilfe")
+        self.bt_hilfe.setIcon(stil.standardIcon(QStyle.StandardPixmap.SP_DialogHelpButton))
+        self.bt_hilfe.setMinimumHeight(38)
+        self.bt_hilfe.clicked.connect(self.hilfe_zeigen)
+        zeile.addWidget(self.bt_hilfe)
         haupt.addLayout(zeile)
 
         # Fortschritt
@@ -254,6 +260,39 @@ class GeodatenaboDialog(QDialog):
         form.addRow("Format", self.format_demo)
         lay.addLayout(form)
         return seite
+
+    def hilfe_zeigen(self):
+        """Hilfe in einem eigenen Fenster (bleibt neben dem Dialog offen)."""
+        if getattr(self, "_hilfe", None) is None:
+            self._hilfe = QDialog(self)
+            self._hilfe.setWindowTitle("GIS-Akademie Geodatenabo – Hilfe")
+            self._hilfe.resize(640, 720)
+            lay = QVBoxLayout(self._hilfe)
+            self._hilfe_text = QTextBrowser()
+            self._hilfe_text.setOpenExternalLinks(True)
+            teile = []
+            for titel, text in G.hilfe("qgis"):
+                teile.append(f"<h3>{html.escape(titel)}</h3>")
+                punkte = []
+                for zeile in text.split("\n"):
+                    if zeile.startswith("• "):
+                        punkte.append(f"<li>{html.escape(zeile[2:])}</li>")
+                        continue
+                    if punkte:
+                        teile.append("<ul>" + "".join(punkte) + "</ul>")
+                        punkte = []
+                    teile.append(f"<p>{html.escape(zeile)}</p>")
+                if punkte:
+                    teile.append("<ul>" + "".join(punkte) + "</ul>")
+            seite = "".join(teile).replace(HOMEPAGE, f'<a href="{HOMEPAGE}">{HOMEPAGE}</a>')
+            self._hilfe_text.setHtml(seite)
+            lay.addWidget(self._hilfe_text)
+            zu = QPushButton("Schließen")
+            zu.clicked.connect(self._hilfe.close)
+            lay.addWidget(zu, 0, Qt.AlignmentFlag.AlignRight)
+        self._hilfe.show()
+        self._hilfe.raise_()
+        self._hilfe.activateWindow()
 
     def _reiterhoehe(self):
         """Der Reiterbereich so hoch wie der sichtbare Reiter (sonst bekommt der kurze Demo-Reiter die Höhe des
@@ -363,14 +402,14 @@ class GeodatenaboDialog(QDialog):
         box.setVisible(os.name == "nt")                # die Aufgabenplanung gibt es nur unter Windows
         return box
 
-    def _automatik_anzeigen(self, text: str | None = None):
+    def _automatik_anzeigen(self):
+        """Statuszeile: wann die Aufgabe läuft, für welchen Ordner und mit welcher Auswahl."""
         if os.name != "nt":
             return
-        vorhanden = G.aufgabe_vorhanden()
-        self.bt_auto_aus.setEnabled(vorhanden)
-        self.lb_auto.setText(text or ("Eingerichtet – läuft auch, wenn QGIS geschlossen ist (nur wenn Sie an Windows "
-                                      "angemeldet sind; verpasste Termine werden nachgeholt)." if vorhanden
-                                      else "Nicht eingerichtet. Zuerst anmelden und die Auswahl anhaken."))
+        stand = G.aufgabe_stand()
+        self.bt_auto_aus.setEnabled(stand is not None)
+        self.lb_auto.setText(stand["text"] if stand
+                             else "Nicht eingerichtet. Zuerst anmelden und die Auswahl anhaken.")
 
     def automatik_einrichten(self):
         if self.server_abo is None:
@@ -399,11 +438,11 @@ class GeodatenaboDialog(QDialog):
             QMessageBox.warning(self, "Geodatenabo", f"Die Aufgabe konnte nicht angelegt werden: {e}")
             return
         self._einstellungen_speichern()
-        text = (f"Eingerichtet: {self.intervall.currentText()} um {uhrzeit} Uhr für {ziel} – läuft auch, wenn QGIS "
-                "geschlossen ist (nur wenn Sie an Windows angemeldet sind; verpasste Termine werden nachgeholt).")
-        self._automatik_anzeigen(text)
-        self._melde("INFO", "Automatische Aktualisierung: " + text + " Das Passwort wurde dafür verschlüsselt "
-                            "gespeichert (nur für Ihr Windows-Konto lesbar).")
+        self._automatik_anzeigen()
+        self._melde("INFO", "Automatische Aktualisierung: " + self.lb_auto.text() + " Sie läuft auch, wenn QGIS "
+                            "geschlossen ist (nur wenn Sie an Windows angemeldet sind; verpasste Termine werden "
+                            "nachgeholt). Das Passwort wurde dafür verschlüsselt gespeichert (nur für Ihr "
+                            "Windows-Konto lesbar).")
 
     def automatik_entfernen(self):
         entfernt = G.aufgabe_entfernen()
