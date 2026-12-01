@@ -289,7 +289,7 @@ class GeodatenaboDialog(QDialog):
             self._hilfe_text.setOpenExternalLinks(True)
             teile = []
             for titel, text in G.hilfe("qgis"):
-                teile.append(f'<h3 style="color:#1565c0; margin-top:18px; margin-bottom:2px">{html.escape(titel)}'
+                teile.append(f'<h3 style="margin-top:18px; margin-bottom:2px">{html.escape(titel)}'
                              '</h3><hr>')
                 punkte = []
                 for zeile in text.split("\n"):
