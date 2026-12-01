@@ -141,6 +141,22 @@ class GeodatenaboDialog(QDialog):
         self.reiter = QTabWidget()
         self.reiter.addTab(self._reiter_demo(), "Demodaten")
         self.reiter.addTab(self._reiter_abo(), "Geodaten-Abo")
+        # Hilfe: rundes Fragezeichen oben rechts in der Reiterleiste
+        self.bt_hilfe = QPushButton("?")
+        self.bt_hilfe.setToolTip("Hilfe")
+        self.bt_hilfe.setFixedSize(24, 24)
+        self.bt_hilfe.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.bt_hilfe.setStyleSheet(
+            "QPushButton { background-color: #1976d2; color: white; font-weight: bold; border: none;"
+            " border-radius: 12px; }"
+            "QPushButton:hover { background-color: #1e88e5; }"
+            "QPushButton:pressed { background-color: #0d47a1; }")
+        self.bt_hilfe.clicked.connect(self.hilfe_zeigen)
+        ecke = QWidget()
+        ecke_lay = QHBoxLayout(ecke)
+        ecke_lay.setContentsMargins(0, 0, 2, 3)
+        ecke_lay.addWidget(self.bt_hilfe)
+        self.reiter.setCornerWidget(ecke, Qt.Corner.TopRightCorner)
         haupt.addWidget(self.reiter, 0)
 
         # Zielordner (je Reiter ein eigener)
@@ -194,11 +210,6 @@ class GeodatenaboDialog(QDialog):
         zeile.addWidget(self.bt_laden)
         zeile.addStretch()
         zeile.addWidget(self.bt_abbrechen)
-        self.bt_hilfe = QPushButton("Hilfe")
-        self.bt_hilfe.setIcon(stil.standardIcon(QStyle.StandardPixmap.SP_DialogHelpButton))
-        self.bt_hilfe.setMinimumHeight(38)
-        self.bt_hilfe.clicked.connect(self.hilfe_zeigen)
-        zeile.addWidget(self.bt_hilfe)
         haupt.addLayout(zeile)
 
         # Fortschritt

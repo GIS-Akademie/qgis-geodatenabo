@@ -55,7 +55,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from xml.sax.saxutils import escape
 
-VERSION = "2.6.0"
+VERSION = "2.6.1"
 SERVER_URL = "https://gisserver.gis-akademie.de:5011"
 SERVER_PFAD = "/extern"
 # Oeffentliche Demodaten (ALKIS/ATKIS Bremen) ohne Login, Port 443: manifest.json + Dateien in derselben Gliederung
@@ -2010,11 +2010,19 @@ def hilfe(programm: str = "") -> list[tuple[str, str]]:
                 "Authentifizierungs-Datenbank von QGIS ab (QGIS fragt dafür nach seinem Hauptpasswort)."
                 if qgis else
                 "„Passwort speichern“ legt das Passwort verschlüsselt ab; es ist nur für Ihr Windows-Konto lesbar.")
-    auswahl_aufgabe = ("Die Aufgabe arbeitet mit der Auswahl, die beim Klick auf „Einrichten“ angehakt ist. Nach "
-                       "einer Änderung der Auswahl bitte erneut „Einrichten“ klicken."
-                       if qgis else
-                       "Die Aufgabe arbeitet mit der Auswahl, die zuletzt in diesen Zielordner heruntergeladen "
-                       "wurde. Voraussetzung: einmal mit gespeichertem Passwort herunterladen.")
+    if qgis:
+        welche = ("• Zielordner und Auswahl werden in dem Moment festgehalten, in dem Sie „Einrichten“ klicken: der "
+                  "Ordner im Feld „Zielordner“ und alles, was im Reiter „Geodaten-Abo“ angehakt ist (Bereiche, "
+                  "Format, Bundesländer, Themen).\n"
+                  "• Spätere Änderungen an den Haken und spätere Downloads ändern die Aufgabe nicht. Soll sie "
+                  "andere Daten aktualisieren: Auswahl anpassen und erneut „Einrichten“ klicken.")
+    else:
+        welche = ("• Der Zielordner ist der Ordner, der beim Klick auf „Einrichten“ im Feld „Zielordner“ steht.\n"
+                  "• Die Auswahl ist die, mit der Sie zuletzt im Reiter „Geodaten-Abo“ in diesen Ordner "
+                  "heruntergeladen haben (Bereiche, Format, Bundesländer, Themen, GESAMT-Pakete). Deshalb muss vor "
+                  "dem Einrichten einmal mit gespeichertem Passwort heruntergeladen werden.\n"
+                  "• Jeder weitere Download in diesen Ordner mit anderer Auswahl ändert auch die Auswahl der "
+                  "Aufgabe.")
     return [
         ("Wozu dient das Werkzeug?",
          "Es lädt die Daten des Geodatenabos der GIS-Akademie (ALKIS, ATKIS und Zusatzdaten) in einen Ordner Ihrer "
@@ -2044,17 +2052,28 @@ def hilfe(programm: str = "") -> list[tuple[str, str]]:
          f"Symbolisierung mit. Zum Anzeigen in {name} {laden_in_karte}. Die Daten werden nicht automatisch in die "
          "Karte geladen."),
         ("Automatische Aktualisierung",
-         "„Einrichten“ legt eine Aufgabe in der Windows-Aufgabenplanung an, die den Zielordner täglich, "
-         "wöchentlich (montags) oder monatlich (am 15.) aktualisiert. Empfohlen ist monatlich am 15., dann sind "
-         "alle Aktualisierungen des Monats auf dem Server.\n"
+         "„Einrichten“ legt eine Aufgabe in der Windows-Aufgabenplanung an, die Ihre Daten täglich, wöchentlich "
+         "(montags) oder monatlich (am 15.) aktualisiert. Empfohlen ist monatlich am 15., dann sind alle "
+         "Aktualisierungen des Monats auf dem Server.\n"
          f"• Die Aufgabe läuft auch, wenn {name} geschlossen ist, und braucht keine Administratorrechte.\n"
          "• Sie läuft nur, wenn Sie an Windows angemeldet sind (ein gesperrter Bildschirm genügt). Verpasste "
          "Termine werden nachgeholt.\n"
-         f"• {auswahl_aufgabe}\n"
          "• Das Passwort wird dafür verschlüsselt gespeichert und ist nur für Ihr Windows-Konto lesbar.\n"
-         "• Unter den Knöpfen steht, wann die Aufgabe läuft, für welchen Ordner und mit welcher Auswahl. "
-         "„Entfernen“ löscht die Aufgabe; die Daten bleiben erhalten.\n"
+         "• „Entfernen“ löscht die Aufgabe; die Daten bleiben erhalten.\n"
          "Was die Aufgabe getan hat, steht in der Datei geodatenabo_download.log im Zielordner."),
+        ("Welche Daten aktualisiert die Aufgabe?",
+         "Die Aufgabe aktualisiert genau einen Zielordner mit genau einer Auswahl. Beides steht in der Zeile unter "
+         "den Knöpfen „Einrichten“ und „Entfernen“, zum Beispiel: „Eingerichtet: monatlich (am 15.) um 07:00 Uhr "
+         "für D:\\Geodaten. Auswahl: ALKIS, ATKIS · GeoPackage · BE, TH“.\n"
+         + welche + "\n"
+         "• Aktualisiert werden nur die Pakete dieser Auswahl. Im Beispiel also ALKIS und ATKIS für Berlin und "
+         "Thüringen als GeoPackage – keine anderen Bundesländer, keine Zusatzdaten, keine File-Geodatabase.\n"
+         "• Von diesen Paketen wird geladen, was neu ist oder sich auf dem Server geändert hat. Unveränderte Pakete "
+         "bleiben, wie sie sind. Es wird nichts gelöscht.\n"
+         "• Steht in der Zeile „alle Themen“ oder „alle Bundesländer“, kommen auch Themen bzw. Länder mit, die "
+         "später neu ins Abo aufgenommen werden. Sind einzelne genannt, bleibt es bei diesen.\n"
+         "• Nicht aktualisiert werden: die Demodaten, weitere Zielordner und alles, was nicht in der Auswahl "
+         "steht. Es gibt nur eine Aufgabe; erneutes „Einrichten“ ersetzt die bisherige."),
         ("Wenn etwas nicht klappt",
          "• Server nicht erreichbar: Internetverbindung prüfen. In Firmennetzen kann der Port 5011 gesperrt sein – "
          "bitte Ihre IT um Freigabe von gisserver.gis-akademie.de, Port 5011.\n"
