@@ -3,8 +3,8 @@
 Lädt die Daten des [Geodatenabos der GIS-Akademie](https://www.gis-akademie.de/gis/geodatenabo.html)
 (ALKIS, ATKIS, Zusatzdaten) direkt in QGIS herunter und hält sie aktuell.
 
-- **Demodaten ohne Konto:** ALKIS und ATKIS für Bremen (mit Bremerhaven), öffentlich abrufbar,
-  monatlich auf Aktualisierungen geprüft.
+- **Demodaten ohne Konto:** ALKIS und ATKIS für Bremen (mit Bremerhaven), öffentlich abrufbar;
+  die Daten werden monatlich erneuert.
 - **Geodatenabo:** alle Bundesländer und – im Abo Plus – die Zusatzdaten. Dafür ist ein
   kostenpflichtiges Benutzerkonto der GIS-Akademie nötig.
 - Formate: GeoPackage mit Layerdefinition (`.qlr`) für QGIS, File-Geodatabase mit Layerdatei (`.lyrx`)
@@ -45,7 +45,7 @@ Was dabei außerhalb von QGIS angelegt wird:
 | Was | Wo |
 |---|---|
 | Aufgabe „GIS-Akademie Geodatenabo-Download“ | Windows-Aufgabenplanung (läuft unter dem eigenen Benutzerkonto, nur wenn man angemeldet ist) |
-| Kopie des Download-Skripts `geodatenabo_download.py`, Aufgabendefinition `aufgabe.xml`, `letztes_ziel.txt` | `%LOCALAPPDATA%\GIS-Akademie\Geodatenabo-Download` |
+| Kopie des Download-Skripts `geodatenabo_download.py`, Aufgabendefinition `aufgabe.xml`, `letztes_ziel.txt`; `aufgabe_fehler.log`, falls die Aufgabe schon vor dem Protokoll im Zielordner scheitert | `%LOCALAPPDATA%\GIS-Akademie\Geodatenabo-Download` |
 | Passwort des Abo-Kontos, mit Windows-DPAPI verschlüsselt (nur für das eigene Windows-Konto lesbar) | `%LOCALAPPDATA%\GIS-Akademie\Geodatenabo-Download\zugang_<Benutzer>.bin` |
 | Auswahl (`geodatenabo_download.json`, enthält den Benutzernamen, kein Passwort) und Protokoll (`geodatenabo_download.log`) | im Zielordner |
 
