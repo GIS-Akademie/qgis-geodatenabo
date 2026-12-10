@@ -51,10 +51,12 @@ except ImportError:
     # site neu starten (-S): es gilt nur noch der Ordner von oben. Die Aufgabe wird inzwischen gleich so angelegt.
     if __name__ != "__main__" or sys.flags.no_site:
         raise
-    import subprocess as _sp
-    sys.exit(_sp.call([sys.executable, "-I", "-S", *sys.argv]))
+    import subprocess as _sp  # nosec B404
+    # derselbe Python-Interpreter mit denselben Argumenten, nur ohne site - keine fremde Eingabe
+    sys.exit(_sp.call([sys.executable, "-I", "-S", *sys.argv]))  # nosec B603
 
 import argparse  # noqa: E402
+import contextlib  # noqa: E402
 import datetime as dt  # noqa: E402
 import glob  # noqa: E402
 import hashlib  # noqa: E402
@@ -64,7 +66,7 @@ import json  # noqa: E402
 import logging  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
-import subprocess  # noqa: E402
+import subprocess  # noqa: E402  # nosec B404
 import tempfile  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
@@ -74,9 +76,8 @@ import urllib.request  # noqa: E402
 import zipfile  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 from pathlib import Path, PurePosixPath  # noqa: E402
-from xml.sax.saxutils import escape  # noqa: E402
 
-VERSION = "3.0.1"
+VERSION = "3.0.2"
 SERVER_URL = "https://gisserver.gis-akademie.de:5011"
 SERVER_PFAD = "/extern"
 # Oeffentliche Demodaten (ALKIS/ATKIS Bremen) ohne Login, Port 443: manifest.json + Dateien in derselben Gliederung
@@ -180,6 +181,25 @@ def land_passt(land: str, muster: list[str]) -> bool:
         if _normiert(m) == land_n:
             return True
     return False
+
+
+def escape(text: str) -> str:
+    """&, < und > fuer XML maskieren (Aufgabendefinition der Windows-Aufgabenplanung)."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def unescape(text: str) -> str:
+    """Umkehrung von escape()."""
+    return text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+
+def url_oeffnen(anfrage, ctx=None):
+    """Wie urllib.request.urlopen, aber nur fuer http(s)-Adressen - kein file:// oder anderes Schema. anfrage ist
+    eine Adresse oder ein urllib.request.Request; ctx der TLS-Kontext (None = Standard, Zertifikat wird geprueft)."""
+    adresse = anfrage.full_url if isinstance(anfrage, urllib.request.Request) else str(anfrage)
+    if urllib.parse.urlsplit(adresse).scheme not in ("https", "http"):
+        raise ValueError(f"Adresse nicht erlaubt: {adresse}")
+    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx)).open(anfrage, timeout=TIMEOUT)
 
 
 def verbindungsfehler_text(e: BaseException) -> str:
@@ -443,7 +463,7 @@ class Server:
             req = urllib.request.Request(f"{self.url}/webapi/{cgi}", data=daten.encode("utf-8"), headers=headers or {})
         else:
             req = urllib.request.Request(f"{self.url}/webapi/{cgi}?{daten}", headers=headers or {})
-        return urllib.request.urlopen(req, timeout=TIMEOUT, context=self.ctx)
+        return url_oeffnen(req, self.ctx)
 
     def _api(self, api: str, version: int, method: str, _post: bool = False, _neu: bool = True, **params):
         p = dict(params, api=api, version=version, method=method)
@@ -480,10 +500,8 @@ class Server:
 
     def abmelden(self) -> None:
         if self.sid:
-            try:
+            with contextlib.suppress(Exception):       # Abmelden ist nur Hoeflichkeit
                 self._api("SYNO.API.Auth", 6, "logout", session="FileStation")
-            except Exception:
-                pass
             self.sid = None
 
     # --- Dateien ------------------------------------------------------------
@@ -683,8 +701,7 @@ class ManifestQuelle(Server):
     def _lade_manifest(self) -> None:
         try:
             # Zeitstempel in der Adresse: kein Zwischenspeicher liefert ein altes Manifest
-            with urllib.request.urlopen(f"{self._url('manifest.json')}?t={int(time.time())}", timeout=TIMEOUT,
-                                        context=self.ctx) as r:
+            with url_oeffnen(f"{self._url('manifest.json')}?t={int(time.time())}", self.ctx) as r:
                 self.manifest = json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             raise ServerFehler(f"Demodaten nicht verfuegbar ({self.basis}: HTTP {e.code})", e.code)
@@ -736,7 +753,7 @@ class ManifestQuelle(Server):
 
     def _download(self, pfad: str, headers: dict | None = None):
         req = urllib.request.Request(self._url(pfad), headers=headers or {})
-        return urllib.request.urlopen(req, timeout=TIMEOUT, context=self.ctx)
+        return url_oeffnen(req, self.ctx)
 
 
 class _FernDatei(io.RawIOBase):
@@ -1202,7 +1219,8 @@ def _entpacke_7zip(sevenzip: Path, zip_pfad: Path, ordner: Path, gesamt: int, rm
     # Fehlerausgabe in eine Datei statt eine Pipe: eine volle Pipe wuerde 7-Zip blockieren, waehrend hier gewartet wird
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as fehler:
         try:
-            p = subprocess.Popen(befehl, stdout=subprocess.DEVNULL, stderr=fehler,
+            # 7-Zip mit vollem Pfad aus finde_7zip(), Argumente als Liste, ohne Shell
+            p = subprocess.Popen(befehl, stdout=subprocess.DEVNULL, stderr=fehler,  # nosec B603
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.SubprocessError) as e:
             return f"7-Zip nicht ausfuehrbar: {e}"
@@ -1572,8 +1590,8 @@ def _schtasks(*argumente: str) -> subprocess.CompletedProcess:
     """schtasks.exe aus dem Windows-Ordner (nicht ueber den Suchpfad), mit Zeitlimit und ohne Konsolenfenster."""
     exe = Path(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows") / "System32" / "schtasks.exe"
     try:
-        return subprocess.run([str(exe), *argumente], capture_output=True, text=True, errors="replace", timeout=30,
-                              creationflags=_OHNE_FENSTER)
+        return subprocess.run([str(exe), *argumente], capture_output=True, text=True,  # nosec B603
+                              errors="replace", timeout=30, creationflags=_OHNE_FENSTER)
     except (OSError, subprocess.SubprocessError) as e:
         return subprocess.CompletedProcess([str(exe), *argumente], 1, "", str(e))
 
@@ -1683,10 +1701,8 @@ class Sperre:
         return self
 
     def __exit__(self, *a):
-        try:
+        with contextlib.suppress(Exception):
             self.f.close()
-        except Exception:
-            pass
 
 
 # ---------------------------------------------------------------------------
@@ -1867,7 +1883,6 @@ def aufgabe_stand() -> dict | None:
         return None
     stand: dict = {"intervall": None, "uhrzeit": None, "ziel": None, "auswahl": None, "fehlt": None}
     try:
-        from xml.sax.saxutils import unescape
         xml = unescape((APPDIR / "aufgabe.xml").read_text(encoding="utf-16"))
         for marke, intervall in (("ScheduleByDay", "taeglich"), ("ScheduleByWeek", "woechentlich"),
                                  ("ScheduleByMonth", "monatlich")):
@@ -2139,10 +2154,8 @@ def _schnittstelle_auftrag(auftrag: dict, aus, rm: _SchnittstellenRueckmeldung) 
                 "hinweis": hinweis, "fehler": f"{erg.fehler} Paket(e) mit Fehler - siehe Protokoll"
                 if erg.fehler else None}
     finally:
-        try:
+        with contextlib.suppress(Exception):
             server.abmelden()
-        except Exception:
-            pass
         protokoll_einrichten(None)
 
 
@@ -2184,10 +2197,8 @@ def schnittstelle(ein=None, aus_strom=None) -> int:
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--schnittstelle"]:
-        try:
+        with contextlib.suppress(Exception):
             sys.stdin.reconfigure(encoding="utf-8", errors="replace")
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
         sys.exit(schnittstelle())
     sys.exit(main())
