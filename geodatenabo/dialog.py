@@ -268,15 +268,17 @@ class GeodatenaboDialog(QDialog):
     def _reiter_demo(self) -> QWidget:
         seite = QWidget()
         lay = QVBoxLayout(seite)
-        info = QLabel("Kostenlose Demodaten zum Ausprobieren: <b>ALKIS und ATKIS für Bremen</b> (mit Bremerhaven).<br>"
-                      "Die Daten werden jeden Monat auf Aktualisierungen geprüft.<br>"
-                      f'Alle Bundesländer und die Zusatzdaten gibt es im <a href="{HOMEPAGE}">Geodatenabo der '
-                      "GIS-Akademie</a>.")
+        info = QLabel("Kostenlose Demodaten zum Ausprobieren: <b>ALKIS, ATKIS und Zusatzdaten für einen Ausschnitt "
+                      "von Hamburg</b> (6 × 6 km: Innenstadt, Hafen und der Norden von Wilhelmsburg).<br>"
+                      "Aufbau und Symbolisierung sind wie im Abo.<br>"
+                      f'Alle Bundesländer und die bundesweiten Zusatzdaten gibt es im <a href="{HOMEPAGE}">'
+                      "Geodatenabo der GIS-Akademie</a>.")
         info.setWordWrap(True)
         info.setOpenExternalLinks(True)
         lay.addWidget(info)
         zeile = QHBoxLayout()
-        self.cb_demo = {"alkis": QCheckBox("ALKIS Bremen"), "atkis": QCheckBox("ATKIS Bremen")}
+        self.cb_demo = {"alkis": QCheckBox("ALKIS"), "atkis": QCheckBox("ATKIS"),
+                        "zusatz": QCheckBox("Zusatzdaten (alle Themen)")}
         for cb in self.cb_demo.values():
             zeile.addWidget(cb)
         zeile.addStretch()
@@ -509,7 +511,8 @@ class GeodatenaboDialog(QDialog):
         self._ziele = {DEMO: s.value(SETTINGS + "ziel_demo", str(dokumente / "Geodatenabo_Demo")),
                        ABO: s.value(SETTINGS + "ziel_abo", str(dokumente / "Geodatenabo"))}
         for k, cb in self.cb_demo.items():
-            cb.setChecked(k in (_liste(s.value(SETTINGS + "bereiche_demo", [])) or ["atkis"]))
+            # eigener Schlüssel seit den Demodaten Hamburg (1.0): Vorgabe ist jetzt alles
+            cb.setChecked(k in _liste(s.value(SETTINGS + "bereiche_demo_v2", list(self.cb_demo))))
         for box, schluessel in ((self.format_demo, "format_demo"), (self.format_abo, "format_abo")):
             box.setCurrentIndex(max(box.findData(s.value(SETTINGS + schluessel, "gpkg")), 0))
         self._stellt_wieder_her = True
@@ -548,7 +551,7 @@ class GeodatenaboDialog(QDialog):
         s.setValue(SETTINGS + "modus", MODI[self.reiter.currentIndex()])
         s.setValue(SETTINGS + "ziel_demo", self._ziele[DEMO])
         s.setValue(SETTINGS + "ziel_abo", self._ziele[ABO])
-        s.setValue(SETTINGS + "bereiche_demo", [k for k, cb in self.cb_demo.items() if cb.isChecked()])
+        s.setValue(SETTINGS + "bereiche_demo_v2", [k for k, cb in self.cb_demo.items() if cb.isChecked()])
         s.setValue(SETTINGS + "format_demo", self.format_demo.currentData())
         s.setValue(SETTINGS + "format_abo", self.format_abo.currentData())
         s.setValue(SETTINGS + "benutzer", self.benutzer.text().strip())
@@ -686,7 +689,7 @@ class GeodatenaboDialog(QDialog):
         if self.reiter.currentIndex() == DEMO:
             bereiche = [b for b, cb in self.cb_demo.items() if cb.isChecked()]
             if not bereiche:
-                QMessageBox.warning(self, "Geodatenabo", "Bitte ALKIS und/oder ATKIS anhaken.")
+                QMessageBox.warning(self, "Geodatenabo", "Bitte ALKIS, ATKIS oder Zusatzdaten anhaken.")
                 return None, None
             return G.ManifestQuelle(G.DEMO_URL), G.Auswahl(bereiche, self.format_demo.currentData())
         bereiche = [b for b, cb in self.cb_bereich.items() if cb.isChecked()]

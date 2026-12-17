@@ -18,7 +18,7 @@ geaenderte Pakete werden neu geladen und ersetzen die alten Daten an Ort und Ste
 (Ordnernamen ohne Monat, damit Projekte in ArcGIS/QGIS ihre Pfade behalten):
 
     <Ziel>\\ALKIS_DATEN\\FGDB\\Nordrhein_Westfalen\\<Kreis>\\nas_<kreis>.gdb (+ .lyrx)
-    <Ziel>\\ATKIS_DATEN\\GPKG\\Bremen\\nas_atkis_bremen.gpkg (+ .qlr)
+    <Ziel>\\ATKIS_DATEN\\GPKG\\Hamburg\\nas_atkis_hamburg.gpkg (+ .qlr)
     <Ziel>\\ZUSATZDATEN\\FGDB\\Energie\\Offshore_BSH_FGDB\\...
 """
 
@@ -77,10 +77,11 @@ import zipfile  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 from pathlib import Path, PurePosixPath  # noqa: E402
 
-VERSION = "3.0.2"
+VERSION = "3.1.0"
 SERVER_URL = "https://gisserver.gis-akademie.de:5011"
 SERVER_PFAD = "/extern"
-# Oeffentliche Demodaten (ALKIS/ATKIS Bremen) ohne Login, Port 443: manifest.json + Dateien in derselben Gliederung
+# Oeffentliche Demodaten (ALKIS, ATKIS und Zusatzdaten fuer einen Ausschnitt von Hamburg) ohne Login, Port 443:
+# manifest.json + Dateien in derselben Gliederung
 DEMO_URL = "https://download.gis-akademie.de/demodaten"
 # Kurzname -> (Ordner auf dem Server, Anzeigename). ALKIS/ATKIS sind nach Bundesland gegliedert, Zusatzdaten nach Thema.
 BEREICHE = {"alkis": ("ALKIS_DATEN", "ALKIS"), "atkis": ("ATKIS_DATEN", "ATKIS"),
@@ -1945,8 +1946,10 @@ def hilfe(programm: str = "") -> list[tuple[str, str]]:
          "Wahl und hält sie aktuell. Geladen wird nur, was neu ist oder sich geändert hat. Es muss nichts "
          "installiert werden und es sind keine Administratorrechte nötig."),
         ("Demodaten",
-         "Zum Ausprobieren ohne Konto: ALKIS und ATKIS für Bremen. Bereich und Format anhaken, Zielordner wählen "
-         "und „Neue Daten herunterladen“ klicken. Die Demodaten werden jeden Monat aktualisiert."),
+         "Zum Ausprobieren ohne Konto: ALKIS, ATKIS und alle Zusatzdaten für einen Ausschnitt von Hamburg "
+         "(6 × 6 km: Innenstadt, Hafen und der Norden von Wilhelmsburg). Bereiche und Format anhaken, Zielordner "
+         "wählen und „Neue Daten herunterladen“ klicken. Aufbau, Dateinamen und Symbolisierung sind wie im "
+         "Geodatenabo; die Demodaten haben einen festen Stand und werden nicht laufend aktualisiert."),
         ("Geodaten-Abo: anmelden",
          "Benutzer und Passwort Ihres Geodatenabos eingeben und „Anmelden“ klicken. Danach zeigt das Fenster, "
          "welche Bereiche und Formate Ihr Abo enthält – nur diese lassen sich auswählen.\n" + passwort),
@@ -1964,7 +1967,7 @@ def hilfe(programm: str = "") -> list[tuple[str, str]]:
          "• „Abbrechen“ hält an. Beim nächsten Herunterladen geht es an derselben Stelle weiter."),
         ("Wo liegen die Daten?",
          "Im Zielordner, nach Bereich, Format und Land bzw. Thema geordnet, zum Beispiel "
-         "ALKIS_DATEN\\GPKG\\Bremen oder ZUSATZDATEN\\GPKG\\Energie\\<Paket>. Jedes Paket bringt eine fertige "
+         "ALKIS_DATEN\\GPKG\\Hamburg oder ZUSATZDATEN\\GPKG\\Energie\\<Paket>. Jedes Paket bringt eine fertige "
          f"Symbolisierung mit. Zum Anzeigen in {name} {laden_in_karte}. Die Daten werden nicht automatisch in die "
          "Karte geladen."),
         ("Automatische Aktualisierung",

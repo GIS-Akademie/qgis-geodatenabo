@@ -3,8 +3,8 @@
 Lädt die Daten des [Geodatenabos der GIS-Akademie](https://www.gis-akademie.de/gis/geodatenabo.html)
 (ALKIS, ATKIS, Zusatzdaten) direkt in QGIS herunter und hält sie aktuell.
 
-- **Demodaten ohne Konto:** ALKIS und ATKIS für Bremen (mit Bremerhaven), öffentlich abrufbar;
-  die Daten werden monatlich erneuert.
+- **Demodaten ohne Konto:** ALKIS, ATKIS und alle Zusatzdaten für einen 6 × 6 km großen Ausschnitt von
+  Hamburg (Innenstadt und Hafen), öffentlich abrufbar – mit demselben Aufbau wie im Abo.
 - **Geodatenabo:** alle Bundesländer und – im Abo Plus – die Zusatzdaten. Dafür ist ein
   kostenpflichtiges Benutzerkonto der GIS-Akademie nötig.
 - Formate: GeoPackage mit Layerdefinition (`.qlr`) für QGIS, File-Geodatabase mit Layerdatei (`.lyrx`)
@@ -16,8 +16,6 @@ Lädt die Daten des [Geodatenabos der GIS-Akademie](https://www.gis-akademie.de/
 ## Installation
 
 In QGIS: **Erweiterungen → Erweiterungen verwalten und installieren**, nach „Geodatenabo“ suchen.
-Das Plugin ist als *experimentell* markiert. Damit es in der Liste erscheint, muss unter **Einstellungen**
-„Auch experimentelle Erweiterungen anzeigen“ aktiviert sein.
 
 Ohne Plugin-Verzeichnis: den Ordner `geodatenabo` als Zip packen und über
 **Erweiterungen → Aus ZIP installieren** einspielen.
@@ -77,8 +75,8 @@ Fehler und Wünsche bitte als [Issue](https://github.com/GIS-Akademie/qgis-geoda
 ---
 
 **English:** QGIS plugin to download and keep up to date the German cadastral and topographic data
-(ALKIS, ATKIS) and additional datasets of the GIS-Akademie data subscription. Demo data for Bremen is
-available without an account; full data requires a paid GIS-Akademie subscription. Licensed under GPL v2+.
+(ALKIS, ATKIS) and additional datasets of the GIS-Akademie data subscription. Demo data (ALKIS, ATKIS and the
+additional datasets for a 6 x 6 km part of Hamburg) is available without an account; full data requires a paid GIS-Akademie subscription. Licensed under GPL v2+.
 
 **Scheduled update (optional, Windows only):** only after clicking *Einrichten* (set up) in the
 subscription tab, the plugin creates a task named "GIS-Akademie Geodatenabo-Download" in the Windows
