@@ -805,6 +805,7 @@ class GeodatenaboDialog(QDialog):
             return
         if aufgabe.modus == "pruefen":
             self.lb_fortschritt.setText("Prüfung fertig – mit „Neue Daten herunterladen“ geht es weiter.")
+            self._melde("INFO", "Prüfung fertig: " + self.lb_summe.text())
             return
         e = aufgabe.ergebnis
         text = (f"Fertig: {e.geladen} geladen/aktualisiert, {e.unveraendert} unverändert, {e.fehler} Fehler"

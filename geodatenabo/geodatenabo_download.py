@@ -56,6 +56,7 @@ except ImportError:
     sys.exit(_sp.call([sys.executable, "-I", "-S", *sys.argv]))  # nosec B603
 
 import argparse  # noqa: E402
+import concurrent.futures  # noqa: E402
 import contextlib  # noqa: E402
 import datetime as dt  # noqa: E402
 import glob  # noqa: E402
@@ -77,7 +78,7 @@ import zipfile  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 from pathlib import Path, PurePosixPath  # noqa: E402
 
-VERSION = "3.1.0"
+VERSION = "3.1.1"
 SERVER_URL = "https://gisserver.gis-akademie.de:5011"
 SERVER_PFAD = "/extern"
 # Oeffentliche Demodaten (ALKIS, ATKIS und Zusatzdaten fuer einen Ausschnitt von Hamburg) ohne Login, Port 443:
@@ -127,7 +128,9 @@ def gb(n: int | float) -> str:
         return "?"
     if n >= GB:
         return f"{n / GB:,.1f} GB".replace(",", ".")
-    return f"{n / 1e6:,.0f} MB".replace(",", ".")
+    if n >= 999_500 or n <= 0:
+        return f"{n / 1e6:,.0f} MB".replace(",", ".")
+    return f"{max(n / 1e3, 1):.0f} KB"
 
 
 def dauer(sek: float) -> str:
@@ -1426,27 +1429,43 @@ def plane(server: Server, ziel: Path, auswahl: Auswahl, force: bool = False, res
             pakete.remove(p)
     if pakete:
         log.info(f"{len(pakete)} Paket(e) auf dem Server - pruefe auf Aenderungen ...")
-    try:
-        for nr, p in enumerate(pakete, 1):
-            _pruefe_abbruch(rm)
-            entscheide(p, server, force, rm)
-            rm.fortschritt("pruefe", nr, len(pakete), 0)
-    finally:
-        rm.fortschritt_ende("pruefe")
     geschaetzt = 0
-    for p in pakete:
-        if p.aktion != "laden":
-            continue
-        _pruefe_abbruch(rm)
-        if not p.entpacken:
-            p.entpackt, p.eintraege = 0, 1             # bleibt als Zip liegen
-            continue
+
+    def entpackt(p: Paket) -> None:
+        nonlocal geschaetzt
         try:
             p.entpackt, p.eintraege = server.zipinfo(p.pfad, p.groesse)
         except (ServerFehler, OSError, http.client.HTTPException, zipfile.BadZipFile) as e:
             p.entpackt, p.eintraege = p.groesse * 3, -1
             geschaetzt += 1
             log.debug(f"{p.kurz}: Groesse geschaetzt ({e})")
+
+    try:
+        for nr, p in enumerate(pakete, 1):
+            _pruefe_abbruch(rm)
+            entscheide(p, server, force, rm)
+            rm.fortschritt("pruefe", nr, 2 * len(pakete), 0)
+        # Platzbedarf: entpackte Groesse aus dem Verzeichnis jedes Zips (je Paket ein paar kleine Abrufe) - bei
+        # vielen Paketen nebeneinander, sonst dauert das merklich
+        offen = []
+        for p in pakete:
+            if p.aktion == "laden" and not p.entpacken:
+                p.entpackt, p.eintraege = 0, 1             # bleibt als Zip liegen
+            elif p.aktion == "laden":
+                offen.append(p)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            auftraege = [pool.submit(entpackt, p) for p in offen]
+            try:
+                for nr, a in enumerate(concurrent.futures.as_completed(auftraege), 1):
+                    a.result()
+                    _pruefe_abbruch(rm)
+                    rm.fortschritt("pruefe", len(pakete) + nr * len(pakete) // len(offen), 2 * len(pakete), 0)
+            except BaseException:
+                for a in auftraege:
+                    a.cancel()
+                raise
+    finally:
+        rm.fortschritt_ende("pruefe")
     if geschaetzt:
         log.info(f"{geschaetzt} entpackte Groesse(n) geschaetzt (Faktor 3)")
     return Plan(ziel, pakete, int(reserve_gb * GB), freier_platz(ziel), geschaetzt)
