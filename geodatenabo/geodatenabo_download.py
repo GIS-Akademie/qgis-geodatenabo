@@ -78,7 +78,7 @@ import zipfile  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 from pathlib import Path, PurePosixPath  # noqa: E402
 
-VERSION = "3.1.1"
+VERSION = "3.2.0"
 SERVER_URL = "https://gisserver.gis-akademie.de:5011"
 SERVER_PFAD = "/extern"
 # Oeffentliche Demodaten (ALKIS, ATKIS und Zusatzdaten fuer einen Ausschnitt von Hamburg) ohne Login, Port 443:
@@ -168,16 +168,20 @@ def _normiert(text: str) -> str:
 
 
 LAND_ALIAS = {"NRW": "NW"}
+# Laenderauswahl "kein einzelnes Bundesland": passt auf keinen Landesordner. Gebraucht fuer "nur die bundesweiten
+# Pakete" (mit_bund), denn eine leere Liste heisst "alle Laender".
+KEIN_LAND = "-"
 
 
 def land_passt(land: str, muster: list[str]) -> bool:
     """Exakter Vergleich mit dem Ordnernamen: Kuerzel (NW, BY ...) oder ausgeschriebener Name (Bremen,
-    Sachsen_Anhalt, 'Sachsen-Anhalt'). Kein Teilstring - 'SN' darf nicht Sachsen-Anhalt und Niedersachsen treffen."""
+    Sachsen_Anhalt, 'Sachsen-Anhalt'). Kein Teilstring - 'SN' darf nicht Sachsen-Anhalt und Niedersachsen treffen.
+    Leere Liste = alle Laender, [KEIN_LAND] = keins."""
     if not muster:
         return True
     land_n = _normiert(land)
     for m in muster:
-        if not m.strip():
+        if not m.strip() or m.strip() == KEIN_LAND:
             continue
         kz = LAND_ALIAS.get(m.strip().upper(), m.strip().upper())
         if kz in ISO and _normiert(ISO[kz]) == land_n:
@@ -1353,10 +1357,10 @@ class Auswahl:
     """Was geladen werden soll. bereiche None = alles, was das Login sieht (Abo-Stufe)."""
     bereiche: list[str] | None = None          # alkis, atkis, zusatz
     format: str = "beide"                      # fgdb, gpkg, beide
-    laender: list[str] = field(default_factory=list)
+    laender: list[str] = field(default_factory=list)     # leer = alle, [KEIN_LAND] = keins (nur mit mit_bund)
     themen: list[str] = field(default_factory=list)
-    mit_gesamt: bool = False
-    mit_bund: bool = False
+    mit_gesamt: bool = False                   # auch die landesweit zusammengefuehrten Pakete (<Land>_GESAMT)
+    mit_bund: bool = False                     # auch die bundesweiten Pakete (Ordner *_BRD)
 
     @property
     def formate(self) -> list[str]:
@@ -1883,16 +1887,21 @@ def auswahl_text(gesp: dict) -> str:
     """Gespeicherte Auswahl eines Zielordners in einer Zeile, z. B. fuer die Anzeige der geplanten Aufgabe."""
     bereiche = [b for b in bereiche_aus(gesp.get("bereich")) if b in BEREICHE]
     teile = [", ".join(BEREICHE[b][1] for b in bereiche), FORMAT_TEXT.get(gesp.get("format") or "beide", "")]
+    nur_bund = False
     if any(b in NACH_LAND for b in bereiche):
-        teile.append(", ".join(gesp.get("laender") or []) or "alle Bundesländer")
+        gewaehlt = gesp.get("laender") or []
+        laender = [x for x in gewaehlt if x != KEIN_LAND]
+        nur_bund = bool(gewaehlt) and not laender
+        teile.append(("nur bundesweite Pakete" if gesp.get("mit_bund") else "kein Bundesland") if nur_bund
+                     else ", ".join(laender) or "alle Bundesländer")
     if "zusatz" in bereiche:
         themen = gesp.get("themen") or []
         teile.append("alle Themen" if not themen else ", ".join(t.replace("_", " ") for t in themen)
                      if len(themen) <= 3 else f"{len(themen)} Themen")
     if gesp.get("mit_gesamt"):
         teile.append("mit GESAMT-Paketen")
-    if gesp.get("mit_bund"):
-        teile.append("mit Bundesdaten")
+    if gesp.get("mit_bund") and not nur_bund:
+        teile.append("mit bundesweiten Paketen")
     return " · ".join(t for t in teile if t)
 
 
@@ -1949,14 +1958,14 @@ def hilfe(programm: str = "") -> list[tuple[str, str]]:
     if qgis:
         welche = ("• Zielordner und Auswahl werden in dem Moment festgehalten, in dem Sie „Einrichten“ klicken: der "
                   "Ordner im Feld „Zielordner“ und alles, was im Reiter „Geodaten-Abo“ angehakt ist (Bereiche, "
-                  "Format, Bundesländer, Themen).\n"
+                  "Format, Bundesländer, Themen, GESAMT- und bundesweite Pakete).\n"
                   "• Spätere Änderungen an den Haken und spätere Downloads ändern die Aufgabe nicht. Soll sie "
                   "andere Daten aktualisieren: Auswahl anpassen und erneut „Einrichten“ klicken.")
     else:
         welche = ("• Der Zielordner ist der Ordner, der beim Klick auf „Einrichten“ im Feld „Zielordner“ steht.\n"
                   "• Die Auswahl ist die, mit der Sie zuletzt im Reiter „Geodaten-Abo“ in diesen Ordner "
-                  "heruntergeladen haben (Bereiche, Format, Bundesländer, Themen, GESAMT-Pakete). Deshalb muss vor "
-                  "dem Einrichten einmal mit gespeichertem Passwort heruntergeladen werden.\n"
+                  "heruntergeladen haben (Bereiche, Format, Bundesländer, Themen, GESAMT- und bundesweite Pakete). "
+                  "Deshalb muss vor dem Einrichten einmal mit gespeichertem Passwort heruntergeladen werden.\n"
                   "• Jeder weitere Download in diesen Ordner mit anderer Auswahl ändert auch die Auswahl der "
                   "Aufgabe.")
     return [
@@ -1976,6 +1985,13 @@ def hilfe(programm: str = "") -> list[tuple[str, str]]:
          "• Bereiche: ALKIS, ATKIS, Zusatzdaten\n"
          "• Format: GeoPackage (für QGIS), File-Geodatabase (für ArcGIS Pro) oder beides\n"
          "• Bundesländer für ALKIS und ATKIS, Themen für die Zusatzdaten\n"
+         "• Landesweit zusammengeführte ALKIS-Pakete (GESAMT): Einige Länder liefern ALKIS in mehreren Teilgebieten, "
+         "zum Beispiel je Kreis. Mit diesem Haken kommt für diese Länder zusätzlich ein Paket, in dem das ganze "
+         "Land zusammengeführt ist (Ordner <Land>_GESAMT).\n"
+         "• Bundesweite Pakete: ALKIS und ATKIS jeweils für ganz Deutschland in einem Paket (Ordner ALKIS_BRD und "
+         "ATKIS_BRD). Diese Pakete sind sehr groß; „Auf neue Daten prüfen“ zeigt die Größe vor dem Laden. Sie "
+         "kommen zusätzlich zu den angehakten Bundesländern. Ist kein Bundesland angehakt, werden nur die "
+         "bundesweiten Pakete geladen.\n"
          "Geladen wird nur, was angehakt ist. „Alle auswählen“ hakt die ganze Liste an; dann kommen auch Themen "
          "mit, die später neu hinzukommen."),
         ("Prüfen und herunterladen",
@@ -2152,7 +2168,7 @@ def _schnittstelle_auftrag(auftrag: dict, aus, rm: _SchnittstellenRueckmeldung) 
         ziel.mkdir(parents=True, exist_ok=True)
         auswahl = Auswahl(auftrag.get("bereiche") or None, auftrag.get("format", "beide"),
                           auftrag.get("laender") or [], auftrag.get("themen") or [],
-                          mit_gesamt=bool(auftrag.get("mit_gesamt")))
+                          mit_gesamt=bool(auftrag.get("mit_gesamt")), mit_bund=bool(auftrag.get("mit_bund")))
         protokoll_einrichten(ziel, "INFO", rm)
         with Sperre(ziel):
             plan = plane(server, ziel, auswahl, reserve_gb=float(auftrag.get("reserve_gb", 20.0)), rm=rm)

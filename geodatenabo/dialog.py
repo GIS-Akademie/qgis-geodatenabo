@@ -1,8 +1,8 @@
 """Dialog des Plugins: zwei Reiter (Demodaten ohne Anmeldung, Geodaten-Abo mit Anmeldung), darunter Zielordner,
 Prüfen, Herunterladen, Abbrechen, Paketliste und Protokoll.
 
-Alles Netzwerk und Dateien läuft im Kern (geodatenabo_download.py, auch als Kommandozeile im Einsatz); hier nur
-Oberfläche. Lange Arbeiten laufen als GeodatenaboAufgabe im Hintergrund.
+Alles Netzwerk und Dateien läuft im Kern (geodatenabo_download.py); hier nur Oberfläche. Lange Arbeiten laufen als
+GeodatenaboAufgabe im Hintergrund.
 """
 
 from __future__ import annotations
@@ -48,6 +48,11 @@ def _liste(wert) -> list[str]:
     if not wert:
         return []
     return [wert] if isinstance(wert, str) else [str(w) for w in wert]
+
+
+def _wahr(wert) -> bool:
+    """Wahrheitswert aus QgsSettings: je nach Ablage kommt er als bool oder als Text "true"/"false" zurück."""
+    return wert if isinstance(wert, bool) else str(wert).strip().lower() in ("true", "1")
 
 
 def _checkliste(eintraege: list[tuple[str, str]]) -> QListWidget:
@@ -388,12 +393,25 @@ class GeodatenaboDialog(QDialog):
             raster.addWidget(liste, 3, spalte)
             knopf.clicked.connect(lambda _=False, li=liste: self._alle_umschalten(li))
             liste.itemChanged.connect(lambda _=None, li=liste, bt=knopf: self._alle_knopf(li, bt))
+        self.cb_gesamt = QCheckBox("Auch landesweit zusammengeführte ALKIS-Pakete (GESAMT) laden")
+        self.cb_gesamt.setToolTip(
+            "Einige Länder liefern ALKIS in mehreren Teilgebieten, zum Beispiel je Kreis. Mit diesem Haken kommt für "
+            "diese Länder zusätzlich ein Paket, in dem das ganze Land zusammengeführt ist.")
+        self.cb_bund = QCheckBox("Auch die bundesweiten Pakete (ALKIS/ATKIS für ganz Deutschland) laden")
+        self.cb_bund.setToolTip(
+            "ALKIS und ATKIS jeweils für ganz Deutschland in einem Paket. Diese Pakete sind sehr groß – „Auf neue "
+            "Daten prüfen“ zeigt die Größe vor dem Laden. Sie kommen zusätzlich zu den angehakten Bundesländern; "
+            "ist kein Bundesland angehakt, werden nur die bundesweiten Pakete geladen.")
+        raster.addWidget(self.cb_gesamt, 4, 0, 1, 2)
+        raster.addWidget(self.cb_bund, 5, 0, 1, 2)
         lay.addWidget(box)
         lay.addWidget(self._box_automatik())
         # Wer ein Thema bzw. Land anhakt, will diesen Bereich: Bereich automatisch mit anhaken (sonst würde die
         # Auswahl stillschweigend ignoriert)
         self.themen.itemChanged.connect(lambda item: self._bereich_mitnehmen(item, ["zusatz"]))
         self.laender.itemChanged.connect(lambda item: self._bereich_mitnehmen(item, list(G.NACH_LAND)))
+        for cb in (self.cb_gesamt, self.cb_bund):       # beide gehören zu ALKIS/ATKIS
+            cb.toggled.connect(lambda an: self._bereiche_anhaken(list(G.NACH_LAND)) if an else None)
         self.bt_verbinden.clicked.connect(self.verbinden)
         self.passwort.returnPressed.connect(self.verbinden)
         return seite
@@ -496,7 +514,12 @@ class GeodatenaboDialog(QDialog):
         knopf.setText("Alle abwählen" if self._alle_angehakt(liste) else "Alle auswählen")
 
     def _bereich_mitnehmen(self, item, bereiche: list[str]):
-        if self._stellt_wieder_her or item.checkState() != GEPRUEFT:
+        if item.checkState() == GEPRUEFT:
+            self._bereiche_anhaken(bereiche)
+
+    def _bereiche_anhaken(self, bereiche: list[str]):
+        """Hakt die Bereiche an, wenn von ihnen noch keiner angehakt ist (nicht beim Wiederherstellen)."""
+        if self._stellt_wieder_her:
             return
         boxen = [self.cb_bereich[b] for b in bereiche if b in self.cb_bereich]
         if boxen and not any(cb.isChecked() and cb.isEnabled() for cb in boxen):
@@ -517,6 +540,8 @@ class GeodatenaboDialog(QDialog):
             box.setCurrentIndex(max(box.findData(s.value(SETTINGS + schluessel, "gpkg")), 0))
         self._stellt_wieder_her = True
         _auswahl_wiederherstellen(self.laender, _auswahl_lesen(s, "laender"))
+        self.cb_gesamt.setChecked(_wahr(s.value(SETTINGS + "mit_gesamt", False)))
+        self.cb_bund.setChecked(_wahr(s.value(SETTINGS + "mit_bund", False)))
         self._stellt_wieder_her = False
         self.benutzer.setText(s.value(SETTINGS + "benutzer", ""))
         self.intervall.setCurrentIndex(max(self.intervall.findData(s.value(SETTINGS + "intervall", "monatlich")), 0))
@@ -558,6 +583,8 @@ class GeodatenaboDialog(QDialog):
         s.setValue(SETTINGS + "intervall", self.intervall.currentData())
         s.setValue(SETTINGS + "uhrzeit", self.uhrzeit.time().toString("HH:mm"))
         s.setValue(SETTINGS + "laender_v2", _auswahl_merken(self.laender))
+        s.setValue(SETTINGS + "mit_gesamt", self.cb_gesamt.isChecked())
+        s.setValue(SETTINGS + "mit_bund", self.cb_bund.isChecked())
         if self.themen.count():                        # Themen gibt es erst nach der Anmeldung
             s.setValue(SETTINGS + "themen_v2", _auswahl_merken(self.themen))
         if self.server_abo is not None:
@@ -696,19 +723,22 @@ class GeodatenaboDialog(QDialog):
         if not bereiche:
             QMessageBox.warning(self, "Geodatenabo", "Bitte mindestens einen Bereich anhaken.")
             return None, None
-        # Nichts angehakt heißt nichts (nicht "alle") - dafür gibt es "Alle auswählen"
+        # Nichts angehakt heißt nichts (nicht "alle") - dafür gibt es "Alle auswählen". Ohne Bundesland bleiben für
+        # ALKIS/ATKIS nur die bundesweiten Pakete, wenn sie angehakt sind.
         fehlt = []
-        if any(b in bereiche for b in G.NACH_LAND) and not _angehakt(self.laender):
-            fehlt.append("ALKIS/ATKIS ist angehakt, aber kein Bundesland.")
+        mit_bund = self.cb_bund.isChecked()
+        if any(b in bereiche for b in G.NACH_LAND) and not _angehakt(self.laender) and not mit_bund:
+            fehlt.append("ALKIS/ATKIS ist angehakt, aber kein Bundesland und auch nicht die bundesweiten Pakete.")
         if "zusatz" in bereiche and self.themen.count() and not _angehakt(self.themen):
             fehlt.append("Zusatzdaten sind angehakt, aber kein Thema.")
         if fehlt:
             QMessageBox.warning(self, "Geodatenabo", "\n".join(fehlt) + "\n\nBitte anhaken oder „Alle auswählen“.")
             return None, None
         # alle angehakt -> leere Liste an den Kern = alle (auch Themen, die später dazukommen)
-        laender = [] if self._alle_angehakt(self.laender) else _angehakt(self.laender)
+        laender = [] if self._alle_angehakt(self.laender) else _angehakt(self.laender) or [G.KEIN_LAND]
         themen = [] if self._alle_angehakt(self.themen) else _angehakt(self.themen)
-        return self.server_abo, G.Auswahl(bereiche, self.format_abo.currentData(), laender, themen)
+        return self.server_abo, G.Auswahl(bereiche, self.format_abo.currentData(), laender, themen,
+                                          self.cb_gesamt.isChecked(), mit_bund)
 
     def starten(self, modus: str):
         server, auswahl = self._server_und_auswahl()
