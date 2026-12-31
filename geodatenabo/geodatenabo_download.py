@@ -78,7 +78,7 @@ import zipfile  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 from pathlib import Path, PurePosixPath  # noqa: E402
 
-VERSION = "3.2.0"
+VERSION = "3.2.1"
 SERVER_URL = "https://gisserver.gis-akademie.de:5011"
 SERVER_PFAD = "/extern"
 # Oeffentliche Demodaten (ALKIS, ATKIS und Zusatzdaten fuer einen Ausschnitt von Hamburg) ohne Login, Port 443:
@@ -909,6 +909,9 @@ def finde_sonderablage(server: Server, ziel: Path, bereich: str, ordner: str, fo
                     continue
                 kandidaten.setdefault(v.group("stamm").upper(), []).append(
                     ((1,) + _version(v.group("version")), v.group("version"), v.group("stamm"), "", False, d))
+            elif d.name.lower().endswith(".zip"):
+                log.warning(f"{d.pfad}: Dateiname passt weder zum Schema <Name>_<Format>_<JJJJ>_<MM>.zip noch zu "
+                            "<Name>_<Version>.zip - ausgelassen")
         for liste in kandidaten.values():
             _, stand, schluessel, fmt, entpacken, d = max(liste, key=lambda x: x[0])
             md5 = namen.get(d.name.lower() + ".md5")
@@ -1052,9 +1055,13 @@ def finde_pakete(server: Server, ziel: Path, bereiche: list[str], formate: list[
                 for d in dateien:
                     m = ZIP_RE.match(d.name)
                     if d.ist_ordner or not m:
+                        # ein Zip, das nicht zum Namensschema passt, wuerde sonst stumm fehlen
+                        if not d.ist_ordner and d.name.lower().endswith(".zip"):
+                            log.warning(f"{d.pfad}: Dateiname passt nicht zum Schema "
+                                        "<Name>_<Format>_<JJJJ>_<MM>.zip - ausgelassen")
                         continue
                     if m.group("fmt").upper() != fmt:
-                        log.debug(f"{d.pfad}: Format passt nicht zum Ordner - ausgelassen")
+                        log.warning(f"{d.pfad}: Formatkuerzel im Dateinamen passt nicht zum Ordner {fmt} - ausgelassen")
                         continue
                     if bereich in NACH_LAND and ist_gesamt(m.group("stamm")) and not mit_gesamt:
                         continue
