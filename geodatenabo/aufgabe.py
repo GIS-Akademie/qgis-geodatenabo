@@ -94,10 +94,10 @@ class GeodatenaboAufgabe(QgsTask):
     paketende = pyqtSignal(str, str)
     fertig = pyqtSignal(object)                        # die Aufgabe selbst
 
-    def __init__(self, modus: str, server, ziel: Path, auswahl, reserve_gb: float = 5.0):
+    def __init__(self, modus: str, server, ziel: Path, auswahl, reserve_gb: float | None = None):
         super().__init__("Geodatenabo: " + ("Daten prüfen" if modus == "pruefen" else "Daten laden"))
         self.modus, self.server, self.ziel, self.auswahl = modus, server, Path(ziel), auswahl
-        self.reserve_gb = reserve_gb
+        self.reserve_gb = reserve_gb                   # None: Vorgabe des Kerns (Geodatenabo bzw. Demodaten)
         self.plan = None
         self.ergebnis = None
         self.fehler = None

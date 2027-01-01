@@ -78,7 +78,7 @@ import zipfile  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 from pathlib import Path, PurePosixPath  # noqa: E402
 
-VERSION = "3.2.1"
+VERSION = "3.2.2"
 SERVER_URL = "https://gisserver.gis-akademie.de:5011"
 SERVER_PFAD = "/extern"
 # Oeffentliche Demodaten (ALKIS, ATKIS und Zusatzdaten fuer einen Ausschnitt von Hamburg) ohne Login, Port 443:
@@ -114,6 +114,11 @@ KEIN_ZUGRIFF = {105, 407}            # 402 = FileStation ausgelastet: ein Fehler
 ERLAUBTE_SERVER = {SERVER_URL}
 BLOCK = 8 * 1024 * 1024
 GB = 1e9
+# Platzreserve in GB: so viel muss auf dem Ziellaufwerk ueber den Bedarf der Pakete hinaus frei sein. Die Vorgabe
+# steht nur hier. plane() nimmt sie von der Quelle (Server.reserve_gb), solange der Aufrufer keinen Wert nennt -
+# keine Oberflaeche gibt eine eigene Zahl vor.
+RESERVE_GB = 10.0                    # Geodatenabo: einzelne Pakete sind viele GB gross
+RESERVE_DEMO_GB = 1.0                # Demodaten: alle Pakete beider Formate brauchen entpackt unter 0,5 GB
 TIMEOUT = 120
 
 log = logging.getLogger("geodaten")
@@ -463,6 +468,7 @@ class Server:
         self.md5_ok = True
         self.umfang = "Ihrem Abo"           # fuer Meldungen "<Bereich>: nicht in <umfang> enthalten"
         self.md5_guenstig = False           # True: Pruefsumme ohne Aufwand bekannt -> jeden Download pruefen
+        self.reserve_gb = RESERVE_GB        # Platzreserve dieser Quelle, wenn plane() keinen Wert bekommt
 
     # --- Grundlagen ---------------------------------------------------------
     def _oeffne(self, params: dict, headers: dict | None = None, cgi: str = "entry.cgi", post: bool = False):
@@ -700,6 +706,7 @@ class ManifestQuelle(Server):
         self.basis = url.rstrip("/")
         self.umfang = "den Demodaten"
         self.md5_guenstig = True
+        self.reserve_gb = RESERVE_DEMO_GB
         self.manifest: dict = {}
         self._dateien: dict[str, dict] = {}
 
@@ -1138,7 +1145,9 @@ def neu_uebernehmen(p: Paket, status: dict) -> bool:
         log.warning(f"    {p.ordner} ist in Benutzung ({e.strerror or e}) - ArcGIS/QGIS schliessen; "
                     "die neuen Daten liegen bereit und werden beim naechsten Start uebernommen")
         return False
-    eigene_uebernehmen(p, status.pop("inhalt_alt", None))
+    # Jetzt liegt im Ordner genau die neue Lieferung: ihre Dateien merken, bevor Eigenes dazukommt
+    status["dateien"] = paket_dateien(p.ordner)
+    eigene_uebernehmen(p, status.pop("inhalt_alt", None), status.pop("dateien_alt", None), status["dateien"])
     status["zustand"] = "fertig"
     schreibe_json(p.status_datei, status)
     if p.alt_ordner.exists():
@@ -1146,27 +1155,68 @@ def neu_uebernehmen(p: Paket, status: dict) -> bool:
     return True
 
 
-def eigene_uebernehmen(p: Paket, alt_inhalt: list[str] | None) -> None:
-    """Eintraege im alten Ordner, die nicht aus dem Paket stammen (eigene Projekte, Notizen), in den neuen Ordner
-    verschieben. Ohne Inhaltsliste des alten Pakets ist nichts sicher zuzuordnen - dann bleibt es beim Ersetzen."""
-    if alt_inhalt is None or not p.alt_ordner.is_dir():
+def paket_dateien(ordner: Path) -> list[str]:
+    """Alle Dateien unter ordner als relative Pfade mit "/". Eine File-Geodatabase (Ordner *.gdb) zaehlt als ein
+    Eintrag: was in ihr liegt, gehoert immer zum Paket."""
+    dateien: list[str] = []
+    for wurzel, unterordner, namen in os.walk(ordner):
+        rel = Path(wurzel).relative_to(ordner)
+        gdb = [n for n in unterordner if n.lower().endswith(".gdb")]
+        unterordner[:] = [n for n in unterordner if n not in gdb]
+        dateien += [(rel / n).as_posix() for n in gdb + namen]
+    return sorted(dateien)
+
+
+def eigene_uebernehmen(p: Paket, alt_inhalt: list[str] | None, alt_dateien: list[str] | None = None,
+                       neu_dateien: list[str] | None = None) -> None:
+    """Was im alten Ordner nicht aus dem Paket stammt (eigene Projekte, Notizen), in den neuen Ordner verschieben -
+    auch aus Unterordnern des Pakets. Eine File-Geodatabase des Pakets wird als Ganzes ersetzt.
+    Was zum Paket gehoerte, sagt alt_dateien (alle Dateien der alten Lieferung mit Pfad). Statusdateien bis Kern 3.2.1
+    kennen nur die oberste Ebene (alt_inhalt): darunter gilt als Paketdatei, was die neue Lieferung (neu_dateien) an
+    derselben Stelle mitbringt. Ohne jede Liste gilt das auf allen Ebenen. Im Zweifel bleibt eine Datei erhalten."""
+    if not p.alt_ordner.is_dir():
         return
-    bekannt = {n.lower() for n in alt_inhalt}
-    for e in sorted(p.alt_ordner.iterdir()):
-        if e.name.lower() in bekannt:
-            continue
-        ziel = p.ordner / e.name
-        if ziel.exists():
-            ziel = p.ordner / f"{e.stem}_eigen{e.suffix}"
-        try:
-            shutil.move(str(e), str(ziel))
-            log.info(f"    eigene Datei uebernommen: {ziel.name}")
-        except OSError as x:
-            sicher = p.ordner.with_name(f"{p.ordner.name}.alt_{dt.datetime.now():%Y%m%d_%H%M%S}")
-            os.rename(p.alt_ordner, sicher)
-            log.warning(f"    eigene Datei {e.name} nicht uebernommen ({x}) - die alten Daten liegen "
-                        f"unveraendert in {sicher}")
-            return
+
+    def mit_ordnern(pfade: list[str]) -> set[str]:
+        menge: set[str] = set()
+        for pfad in pfade:
+            teile = pfad.lower().split("/")
+            menge.update("/".join(teile[:i]) for i in range(1, len(teile) + 1))
+        return menge
+
+    genau = mit_ordnern(alt_dateien) if alt_dateien is not None else None
+    oben = {n.lower() for n in alt_inhalt} if alt_inhalt is not None else None
+    neu = mit_ordnern(neu_dateien if neu_dateien is not None else paket_dateien(p.ordner))
+    offen = [(p.alt_ordner, "")]
+    while offen:
+        ordner, vor = offen.pop()
+        for e in sorted(ordner.iterdir()):
+            rel = vor + e.name
+            if genau is not None:
+                sicher, vom_paket = True, rel.lower() in genau
+            elif oben is not None and not vor:
+                sicher, vom_paket = True, rel.lower() in oben
+            else:
+                sicher, vom_paket = False, rel.lower() in neu
+            if vom_paket:
+                if e.is_dir() and not e.name.lower().endswith(".gdb"):
+                    offen.append((e, rel + "/"))
+                continue
+            ziel = p.ordner / rel
+            if ziel.exists():
+                ziel = ziel.with_name(f"{e.stem}_eigen{e.suffix}")
+            try:
+                ziel.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(e), str(ziel))
+                name = ziel.relative_to(p.ordner).as_posix()
+                log.info(f"    eigene Datei uebernommen: {name}" if sicher else
+                         f"    nicht Teil der neuen Lieferung, bleibt erhalten: {name}")
+            except OSError as x:
+                rest = p.ordner.with_name(f"{p.ordner.name}.alt_{dt.datetime.now():%Y%m%d_%H%M%S}")
+                os.rename(p.alt_ordner, rest)
+                log.warning(f"    eigene Datei {rel} nicht uebernommen ({x}) - die alten Daten liegen "
+                            f"unveraendert in {rest}")
+                return
 
 
 def entscheide(p: Paket, server: Server, force: bool, rm: Rueckmeldung = KEINE_RUECKMELDUNG) -> None:
@@ -1348,7 +1398,11 @@ def verarbeite(p: Paket, server: Server, sevenzip: Path | None, reserve: int,
                    # oberste Ebene des Pakets: alles andere im Ordner gehoert dem Kunden und wird uebernommen
                    "inhalt": sorted(e.name for e in p.neu_ordner.iterdir()),
                    "inhalt_alt": alt_status.get("inhalt_alt", alt_status.get("inhalt"))
-                   if alt_status.get("zustand") == "wartet" else alt_status.get("inhalt")})
+                   if alt_status.get("zustand") == "wartet" else alt_status.get("inhalt"),
+                   # alle Dateien der bisherigen Lieferung mit Pfad (neu_uebernehmen merkt sie als "dateien"; fehlt in
+                   # Statusdateien bis Kern 3.2.1 - "inhalt" bleibt, weil aeltere Kerne damit arbeiten)
+                   "dateien_alt": alt_status.get("dateien_alt" if alt_status.get("zustand") == "wartet"
+                                                 else "dateien")})
     schreibe_json(p.status_datei, status)
     ok = neu_uebernehmen(p, status)
     log.info(f"    fertig in {dauer(time.time() - start)}")
@@ -1422,11 +1476,14 @@ class Ergebnis:
     dauer: float = 0.0
 
 
-def plane(server: Server, ziel: Path, auswahl: Auswahl, force: bool = False, reserve_gb: float = 20.0,
+def plane(server: Server, ziel: Path, auswahl: Auswahl, force: bool = False, reserve_gb: float | None = None,
           rm: Rueckmeldung = KEINE_RUECKMELDUNG) -> Plan:
     """Pakete auf dem Server finden, je Paket entscheiden (neu, geaendert, unveraendert) und den Platzbedarf
     ermitteln. Laedt keine Daten. Bereitliegende Daten aus einem frueheren Lauf werden dabei uebernommen.
-    Abbruch zwischen den Paketen (Abgebrochen)."""
+    Abbruch zwischen den Paketen (Abgebrochen). reserve_gb None = die Vorgabe der Quelle (RESERVE_GB beim
+    Geodatenabo, RESERVE_DEMO_GB bei den Demodaten); ein genannter Wert gilt, auch 0."""
+    if reserve_gb is None:
+        reserve_gb = server.reserve_gb
     pakete = finde_pakete(server, ziel, bereiche_aus(auswahl.bereiche), auswahl.formate, auswahl.laender or [],
                           auswahl.themen or [], auswahl.mit_gesamt, auswahl.mit_bund)
     # Zwei Pakete mit demselben Zielordner wuerden sich gegenseitig ueberschreiben (bei ALKIS/ATKIS gilt: ein Paket
@@ -1673,7 +1730,7 @@ def aufgabe_entfernen() -> bool:
 AUSWAHL = ("benutzer", "bereich", "format", "laender", "themen", "mit_gesamt", "mit_bund", "behalte_zip",
            "reserve", "server", "server_pfad")
 VORGABEN = {"bereich": None, "format": "beide", "laender": [], "themen": [], "mit_gesamt": False,
-            "mit_bund": False, "behalte_zip": False, "reserve": 20.0, "server": SERVER_URL,
+            "mit_bund": False, "behalte_zip": False, "reserve": RESERVE_GB, "server": SERVER_URL,
             "server_pfad": SERVER_PFAD}
 
 
@@ -1835,7 +1892,8 @@ def _automatik_lauf(server: Server, ziel: Path, werte: dict) -> int:
     auswahl = Auswahl(bereiche_aus(werte["bereich"]), werte["format"] or "beide", werte["laender"] or [],
                       werte["themen"] or [], bool(werte["mit_gesamt"]), bool(werte["mit_bund"]))
     log.info(f"Auswahl: {werte['benutzer']} - {auswahl_text(werte)}")
-    plan = plane(server, ziel, auswahl, reserve_gb=float(werte["reserve"] if werte["reserve"] is not None else 20.0))
+    # "reserve" aus der Einstellungsdatei im Zielordner gilt; fehlt der Wert, nimmt plane() die Vorgabe des Kerns
+    plan = plane(server, ziel, auswahl, reserve_gb=None if werte["reserve"] is None else float(werte["reserve"]))
     if not plan.pakete:
         log.error("Keine Daten gefunden - Auswahl pruefen (Bereich, Format, Laender, Themen).")
         return 2
@@ -1984,7 +2042,9 @@ def hilfe(programm: str = "") -> list[tuple[str, str]]:
          "Zum Ausprobieren ohne Konto: ALKIS, ATKIS und alle Zusatzdaten für einen Ausschnitt von Hamburg "
          "(6 × 6 km: Innenstadt, Hafen und der Norden von Wilhelmsburg). Bereiche und Format anhaken, Zielordner "
          "wählen und „Neue Daten herunterladen“ klicken. Aufbau, Dateinamen und Symbolisierung sind wie im "
-         "Geodatenabo; die Demodaten haben einen festen Stand und werden nicht laufend aktualisiert."),
+         "Geodatenabo. Die Demodaten werden monatlich aktualisiert, im Anschluss an die Daten des Geodatenabos. Um "
+         "sie auf den neuen Stand zu bringen, erneut „Neue Daten herunterladen“ klicken – geladen wird auch hier "
+         "nur, was sich geändert hat. Die automatische Aktualisierung gilt nur für das Geodatenabo."),
         ("Geodaten-Abo: anmelden",
          "Benutzer und Passwort Ihres Geodatenabos eingeben und „Anmelden“ klicken. Danach zeigt das Fenster, "
          "welche Bereiche und Formate Ihr Abo enthält – nur diese lassen sich auswählen.\n" + passwort),
@@ -2177,8 +2237,9 @@ def _schnittstelle_auftrag(auftrag: dict, aus, rm: _SchnittstellenRueckmeldung) 
                           auftrag.get("laender") or [], auftrag.get("themen") or [],
                           mit_gesamt=bool(auftrag.get("mit_gesamt")), mit_bund=bool(auftrag.get("mit_bund")))
         protokoll_einrichten(ziel, "INFO", rm)
+        reserve = auftrag.get("reserve_gb")            # fehlt im Auftrag: Vorgabe des Kerns je Quelle
         with Sperre(ziel):
-            plan = plane(server, ziel, auswahl, reserve_gb=float(auftrag.get("reserve_gb", 20.0)), rm=rm)
+            plan = plane(server, ziel, auswahl, reserve_gb=None if reserve is None else float(reserve), rm=rm)
             aus({"typ": "plan", "pakete": [_paket_json(p) for p in plan.pakete], "zu_laden": len(plan.laden),
                  "unveraendert": len(plan.unveraendert), "zip_summe": plan.zip_summe,
                  "entpackt_summe": plan.entpackt_summe, "bedarf": plan.bedarf, "frei": plan.frei,
